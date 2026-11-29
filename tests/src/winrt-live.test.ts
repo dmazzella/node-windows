@@ -106,9 +106,9 @@ describe("Generated WinRT projections live on Windows", { skip: process.platform
       assert.equal(query.getFirstValueByName("foo"), "bar");
       assert.equal(query.getFirstValueByName("lang"), "it");
 
-      using parsedJson = jsonMod.JsonObject.parse('{"name":"node-winrt","version":1}');
+      using parsedJson = jsonMod.JsonObject.parse('{"name":"node-windows","version":1}');
       assert.ok(parsedJson);
-      assert.equal(parsedJson.getNamedString("name"), "node-winrt");
+      assert.equal(parsedJson.getNamedString("name"), "node-windows");
       assert.equal(parsedJson.getNamedNumber("version"), 1);
 
       // 2. Windows.Security.Credentials.UI.UserConsentVerifier (event-driven IAsyncOperation<Enum>)

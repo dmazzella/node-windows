@@ -6,4 +6,4 @@
 /.scratch/
 /tests/.generated/
 **/.winrt-gen/
-/examples/*/winrt/
+/examples/*/*/generated/

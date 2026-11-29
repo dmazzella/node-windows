@@ -1,4 +1,4 @@
-name: node-winrt
+name: node-windows
 
 on:
   push:
@@ -23,7 +23,11 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       - run: npm install --ignore-scripts --no-audit --no-fund
+      - run: npm run build
+      - run: node dist/cli/index.js fetch-win32
       - run: npm test
+      - run: npm run test:mirror
+      - run: npm run docs
       - run: npm pack --dry-run
 
   publish:

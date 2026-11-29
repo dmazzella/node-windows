@@ -9,7 +9,7 @@ title: WinUI 3 and Windows App SDK
 On Windows 11, `bootstrapWindowsAppRuntime()` attaches any installed `Microsoft.WindowsAppRuntime.*` framework package directly to an unpackaged `node.exe` process using Windows 11's built-in `kernelbase.dll` Dynamic Dependencies API (`TryCreatePackageDependency` + `AddPackageDependency`):
 
 ```typescript
-import { bootstrapWindowsAppRuntime, enablePerMonitorDpiAwareness, roInitialize, RO_INIT_SINGLETHREADED, startWin32MessageLoop } from "@node-ctypes/winrt";
+import { bootstrapWindowsAppRuntime, enablePerMonitorDpiAwareness, roInitialize, RO_INIT_SINGLETHREADED, startWin32MessageLoop } from "@node-ctypes/windows";
 
 enablePerMonitorDpiAwareness();
 roInitialize(RO_INIT_SINGLETHREADED);
@@ -37,7 +37,7 @@ WinUI 3 requires an STA thread (`RO_INIT_SINGLETHREADED`) and a Win32 message pu
 WinUI 3 classes such as `Application`, `Window`, `Page` and `UserControl` use COM aggregation (`[Composable]`). Generated composable classes support direct ES6 `extends` inheritance with typed `override` methods (generated from `[OverridableAttribute]` interfaces in `.winmd`) and `super({ delegates, onError })`:
 
 ```typescript
-import { bootstrapWindowsAppRuntime, enablePerMonitorDpiAwareness, roInitialize, RO_INIT_SINGLETHREADED } from "@node-ctypes/winrt";
+import { bootstrapWindowsAppRuntime, enablePerMonitorDpiAwareness, roInitialize, RO_INIT_SINGLETHREADED } from "@node-ctypes/windows";
 import { Application, FrameworkElement, Window } from "./winrt/Microsoft.UI.Xaml.ts";
 import { Button, XamlControlsResources } from "./winrt/Microsoft.UI.Xaml.Controls.ts";
 import { IXamlMetadataProvider, XamlReader } from "./winrt/Microsoft.UI.Xaml.Markup.ts";
@@ -73,9 +73,9 @@ using _ = bootstrapWindowsAppRuntime();
 Application.start(() => new App());
 ```
 
-See [examples/hello-winui3/index.ts](../examples/hello-winui3/index.ts) for this minimal app (direct counterpart to `pywinrt/samples/winui3/hello_app.py`), and [examples/winui3-gallery/index.ts](../examples/winui3-gallery/index.ts) for a full Fluent v2 Controls Gallery with `MicaBackdrop`, `NavigationView` and 30 interactive controls. Lower-level `composeWinRTClass` and `createWinRTAggregate` are also exported for custom scenarios.
+See [examples/winui3/hello/index.ts](../examples/winui3/hello/index.ts) for this minimal app (direct counterpart to `pywinrt/samples/winui3/hello_app.py`), and [examples/winui3/gallery/index.ts](../examples/winui3/gallery/index.ts) for a full Fluent v2 Controls Gallery with `MicaBackdrop`, `NavigationView` and 30 interactive controls. Lower-level `composeWinRTClass` and `createWinRTAggregate` are also exported for custom scenarios.
 
-> **Using `async`/`await` inside WinUI 3 event handlers:** `Application.start()` runs WinUI 3's synchronous blocking message loop on the main thread, so Node.js's libuv event loop is paused until `Application.exit()`. When you want `onClick(async () => ...)` handlers that `await` timers, `fetch()`, `fs/promises`, or WinRT `*Async()` APIs while keeping the UI responsive, host XAML via `AppWindow` + `DesktopWindowXamlSource` + `startWin32MessageLoop()` — see [examples/async-winui3/index.ts](../examples/async-winui3/index.ts).
+> **Using `async`/`await` inside WinUI 3 event handlers:** `Application.start()` runs WinUI 3's synchronous blocking message loop on the main thread, so Node.js's libuv event loop is paused until `Application.exit()`. When you want `onClick(async () => ...)` handlers that `await` timers, `fetch()`, `fs/promises`, or WinRT `*Async()` APIs while keeping the UI responsive, host XAML via `AppWindow` + `DesktopWindowXamlSource` + `startWin32MessageLoop()` — see [examples/winui3/async/index.ts](../examples/winui3/async/index.ts).
 
 ## Registration-free WinRT DLLs
 

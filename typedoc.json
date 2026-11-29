@@ -1,16 +1,16 @@
 {
   "$schema": "https://typedoc.org/schema.json",
-  "entryPoints": ["src/index.ts", "src/metadata/index.ts", "src/codegen/generate.ts"],
+  "entryPoints": ["src/index.ts", "src/win32/index.ts", "src/winrt/index.ts", "src/ecma335/index.ts", "src/metadata/index.ts", "src/codegen/index.ts"],
   "tsconfig": "tsconfig.build.json",
   "out": "docs",
-  "name": "@node-ctypes/winrt",
+  "name": "@node-ctypes/windows",
   "readme": "README.md",
   "includeVersion": true,
   "sort": ["source-order"],
   "projectDocuments": ["guides/README.md", "examples/README.md"],
   "navigationLinks": {
-    "GitHub": "https://github.com/dmazzella/node-winrt",
-    "npm": "https://www.npmjs.com/package/@node-ctypes/winrt"
+    "GitHub": "https://github.com/dmazzella/node-windows",
+    "npm": "https://www.npmjs.com/package/@node-ctypes/windows"
   },
   "exclude": ["**/node_modules/**", "**/tests/**", "**/examples/**"],
   "excludePrivate": true,

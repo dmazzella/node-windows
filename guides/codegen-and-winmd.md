@@ -13,7 +13,7 @@ title: Code generation and WinMD metadata
 - Pass `--winapp` to automatically attach the installed Windows App Runtime (`Microsoft.WindowsAppRuntime.*`) via `bootstrapWindowsAppRuntime()` and include its `.winmd` directory (`Microsoft.UI.Xaml.winmd`, `Microsoft.UI.winmd`, `Microsoft.Windows.AI.*.winmd`, ...).
 
 ```typescript
-import { WinMdStore, generateNamespaceModule } from "@node-ctypes/winrt";
+import { WinMdStore, generateNamespaceModule } from "@node-ctypes/windows";
 
 const store = new WinMdStore();
 console.log(store.listNamespaces().filter((ns) => ns.startsWith("Windows.Media")));
@@ -31,7 +31,7 @@ WinRT identifies parameterized generic interfaces and delegates (`IAsyncOperatio
 Large namespaces such as `Microsoft.UI.Xaml.Controls` contain hundreds of classes. Use `--only <Namespace:Type1,Type2,...>` (repeatable in CLI, or `includeTypes` in `GenerateOptions`) to emit only the classes and interfaces you actually need — all required base, static, factory and composable interfaces are retained automatically:
 
 ```sh
-npx node-winrt generate Microsoft.UI.Xaml Microsoft.UI.Xaml.Controls \
+npx node-windows generate Microsoft.UI.Xaml Microsoft.UI.Xaml.Controls \
   --winapp \
   --only Microsoft.UI.Xaml:Application,Window,UIElement,FrameworkElement \
   --only Microsoft.UI.Xaml.Controls:Button,TextBlock,Slider \
@@ -55,3 +55,7 @@ npx node-winrt generate Microsoft.UI.Xaml Microsoft.UI.Xaml.Controls \
 | `byte[]` (`PassArray` / `FillArray` / `ReceiveArray`) | `Uint8Array` input / `Buffer` output (with automatic `CoTaskMemFree`)                                                                                                                              |
 | Polymorphic interface / base-class arguments          | Automatic `queryWinRTArgPointer` (`QueryInterface` when IIDs differ, fast-pathed when equal)                                                                                                       |
 | Casting (`as` / `tryAs`)                              | `element.as(Button)` / `element.tryAs(Button)` (zero-throw `tryQueryInterface`)                                                                                                                    |
+
+## Win32 metadata (`Windows.Win32.winmd`)
+
+See the dedicated [Win32 metadata and code generation](win32-metadata.md) guide for `fetch-win32`, `Win32MdStore`, P/Invoke, structs/unions/fixed arrays, and Win32 COM interfaces.

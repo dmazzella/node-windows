@@ -1,35 +1,47 @@
 {
-  "name": "@node-ctypes/winrt",
+  "name": "@node-ctypes/windows",
   "version": "0.1.0",
-  "description": "Typed Windows Runtime (WinRT) projections and .winmd TypeScript code generator for Node.js powered by @node-ctypes/comtypes and node-ctypes",
+  "description": "Typed Windows (Win32, COM, WinRT & Windows App SDK) projections and .winmd TypeScript code generator for Node.js powered by @node-ctypes/comtypes and node-ctypes",
   "author": "Damiano Mazzella",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/dmazzella/node-winrt.git"
+    "url": "git+https://github.com/dmazzella/node-windows.git"
   },
-  "homepage": "https://github.com/dmazzella/node-winrt#readme",
+  "homepage": "https://github.com/dmazzella/node-windows#readme",
   "bugs": {
-    "url": "https://github.com/dmazzella/node-winrt/issues"
+    "url": "https://github.com/dmazzella/node-windows/issues"
   },
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "bin": {
-    "node-winrt": "./dist/cli.js"
+    "node-windows": "./dist/cli/index.js"
   },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
     },
+    "./win32": {
+      "types": "./dist/win32/index.d.ts",
+      "import": "./dist/win32/index.js"
+    },
+    "./winrt": {
+      "types": "./dist/winrt/index.d.ts",
+      "import": "./dist/winrt/index.js"
+    },
+    "./ecma335": {
+      "types": "./dist/ecma335/index.d.ts",
+      "import": "./dist/ecma335/index.js"
+    },
     "./metadata": {
       "types": "./dist/metadata/index.d.ts",
       "import": "./dist/metadata/index.js"
     },
     "./codegen": {
-      "types": "./dist/codegen/generate.d.ts",
-      "import": "./dist/codegen/generate.js"
+      "types": "./dist/codegen/index.d.ts",
+      "import": "./dist/codegen/index.js"
     },
     "./package.json": "./package.json"
   },
@@ -45,9 +57,10 @@
     "node": ">=24.0.0"
   },
   "keywords": [
+    "windows",
+    "win32",
     "winrt",
     "winmd",
-    "windows",
     "com",
     "comtypes",
     "ffi",
@@ -66,20 +79,7 @@
     "test:unit": "npm run build && node --test \"tests/checks/*.test.ts\"",
     "docs": "typedoc",
     "docs:serve": "typedoc && npx serve docs",
-    "demo:hello-winui3:gen": "node dist/cli.js generate Windows.Foundation Microsoft.UI Microsoft.UI.Xaml Microsoft.UI.Xaml.Controls Microsoft.UI.Xaml.Controls.Primitives Microsoft.UI.Xaml.Markup Microsoft.UI.Xaml.XamlTypeInfo --winapp --only Microsoft.UI.Xaml:Application,ResourceDictionary,Window,UIElement,FrameworkElement --only Microsoft.UI.Xaml.Controls:XamlControlsResources,Button --only Microsoft.UI.Xaml.Controls.Primitives:IButtonBase --out examples/hello-winui3/winrt",
-    "demo:hello-winui3": "node examples/hello-winui3/index.ts",
-    "demo:async-winui3:gen": "node dist/cli.js generate Windows.Foundation Windows.Security.Credentials.UI Microsoft.UI Microsoft.UI.Content Microsoft.UI.Dispatching Microsoft.UI.Windowing Microsoft.UI.Xaml Microsoft.UI.Xaml.Controls Microsoft.UI.Xaml.Controls.Primitives Microsoft.UI.Xaml.Hosting Microsoft.UI.Xaml.Markup --winapp --only Microsoft.UI.Xaml:UIElement,FrameworkElement --only Microsoft.UI.Xaml.Controls:Button,TextBlock,Border --only Microsoft.UI.Xaml.Controls.Primitives:IButtonBase --out examples/async-winui3/winrt",
-    "demo:async-winui3": "node examples/async-winui3/index.ts",
-    "demo:winui3:gen": "node dist/cli.js generate Windows.Foundation Microsoft.UI Microsoft.UI.Windowing Microsoft.UI.Xaml Microsoft.UI.Xaml.Controls Microsoft.UI.Xaml.Controls.Primitives Microsoft.UI.Xaml.Markup Microsoft.UI.Xaml.Media Microsoft.UI.Xaml.XamlTypeInfo --winapp --only Microsoft.UI.Xaml:Application,ResourceDictionary,Window,UIElement,FrameworkElement,IUIElement,IFrameworkElement --only Microsoft.UI.Xaml.Media:SystemBackdrop,MicaBackdrop,ISystemBackdrop,IMicaBackdrop --only Microsoft.UI.Xaml.Controls:XamlControlsResources,NavigationView,NavigationViewItem,NavigationViewSelectionChangedEventArgs,ScrollViewer,TextBlock,TextBox,PasswordBox,NumberBox,AutoSuggestBox,Button,CheckBox,RadioButton,ToggleSwitch,Slider,ProgressBar,ProgressRing,RatingControl,InfoBar,Expander,ComboBox,ListView,ColorPicker,MenuFlyoutItem,ToggleMenuFlyoutItem,SplitButton --only Microsoft.UI.Xaml.Controls.Primitives:ToggleButton,RepeatButton,IButtonBase,IRangeBase,IToggleButton,IRepeatButton,ISelector --out examples/winui3-gallery/winrt",
-    "demo:winui3": "node examples/winui3-gallery/index.ts",
-    "demo:hello:gen": "node dist/cli.js generate Windows.Security.Credentials.UI --out examples/windows-hello/winrt",
-    "demo:hello": "node examples/windows-hello/index.ts",
-    "demo:ocr:gen": "node dist/cli.js generate Windows.Foundation Windows.Storage Windows.Storage.Streams Windows.Graphics.Imaging Windows.Media.Ocr --only Windows.Storage:StorageFile --only Windows.Storage.Streams:IRandomAccessStream --out examples/ocr-image/winrt",
-    "demo:toast:gen": "node dist/cli.js generate Windows.Foundation Windows.Data.Xml.Dom Windows.UI.Notifications --only Windows.Data.Xml.Dom:XmlDocument --only Windows.UI.Notifications:ToastNotification,ToastNotificationManager,ToastNotifier --out examples/toast-notification/winrt",
-    "demo:toast": "node examples/toast-notification/index.ts",
-    "demo:ble:gen": "node dist/cli.js generate Windows.Foundation Windows.Devices.Bluetooth.Advertisement --out examples/bluetooth-scan/winrt",
-    "demo:ble": "node examples/bluetooth-scan/index.ts",
-    "demo:gen:all": "npm run demo:hello-winui3:gen && npm run demo:async-winui3:gen && npm run demo:winui3:gen && npm run demo:hello:gen && npm run demo:ocr:gen && npm run demo:toast:gen && npm run demo:ble:gen",
+    "examples:gen": "node scripts/generate-examples.ts",
     "prepack": "npm run build",
     "prepublishOnly": "npm test"
   },

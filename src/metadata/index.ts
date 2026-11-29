@@ -1,5 +1,27 @@
-export { BlobReader, decodeFieldSig, decodeMethodSig, Ecma335File, ElementType, readSigType, TableId } from "./ecma335.ts";
-export type { CodedIndex, DecodedMethodSig, SigType } from "./ecma335.ts";
+export { BlobReader, decodeFieldSig, decodeMethodSig, Ecma335File, ElementType, readSigType, TableId } from "../ecma335/index.ts";
+export type { ClassLayoutRow, CodedIndex, CustomAttributeRow, DecodedMethodSig, FieldLayoutRow, ImplMapRow, ModuleRefRow, NestedClassRow, SigType, TypeDefRow } from "../ecma335/index.ts";
 
-export { defaultWinMdPaths, WinMdStore } from "./winmd.ts";
-export type { WinRTClassDef, WinRTDelegateDef, WinRTEnumDef, WinRTInterfaceDef, WinRTMethod, WinRTParam, WinRTStructDef, WinRTStructField, WinRTTypeDef, WinRTTypeRef } from "./winmd.ts";
+export { defaultWinMdPaths, WinMdStore } from "../winrt/metadata.ts";
+export type { WinRTClassDef, WinRTDelegateDef, WinRTEnumDef, WinRTInterfaceDef, WinRTMethod, WinRTParam, WinRTStructDef, WinRTStructField, WinRTTypeDef, WinRTTypeRef } from "../winrt/metadata.ts";
+
+export { defaultWin32WinMdPath, fetchWin32Metadata } from "../win32/fetch.ts";
+export type { FetchWin32MetadataOptions } from "../win32/fetch.ts";
+
+export { defaultWin32Arch, Win32ArchFlag, Win32MdStore } from "../win32/metadata.ts";
+export type {
+  Win32Arch,
+  Win32CoClassDef,
+  Win32ComInterfaceDef,
+  Win32ComMethod,
+  Win32ConstantDef,
+  Win32DelegateDef,
+  Win32EnumDef,
+  Win32FunctionDef,
+  Win32NamespaceContent,
+  Win32Param,
+  Win32StructDef,
+  Win32StructField,
+  Win32TypeDef,
+  Win32TypedefDef,
+  Win32TypeRef,
+} from "../win32/metadata.ts";

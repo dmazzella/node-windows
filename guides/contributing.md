@@ -13,7 +13,7 @@ npm run test:types    # declaration and API type tests
 npm run test:unit     # cross-platform ECMA-335 .winmd & PIID unit tests
 npm test              # build + type tests + unit tests + live Windows WinRT & WinUI 3 tests
 npm run test:mirror   # full suite under NODE_CTYPES_NO_EXTERNAL_BUFFERS=1 (Electron / mirror mode)
-npm run demo:gen:all  # regenerate WinRT projections for all 5 examples
+npm run examples:gen  # regenerate projections for all examples (or pass win32 / winrt / winui3 / <group>/<name>)
 npm run docs          # generate TypeDoc HTML documentation in docs/
 npm run docs:serve    # generate docs and serve locally
 npm pack --dry-run    # inspect npm package contents
@@ -21,7 +21,7 @@ npm pack --dry-run    # inspect npm package contents
 
 ## Electron and mirror mode
 
-`@node-ctypes/winrt` works under `NODE_CTYPES_NO_EXTERNAL_BUFFERS=1` (Electron's V8 memory cage). Run `npm run test:mirror` to verify the full suite (including live WinRT async/OCR and WinUI 3 tests) with external ArrayBuffers disabled.
+`@node-ctypes/windows` works under `NODE_CTYPES_NO_EXTERNAL_BUFFERS=1` (Electron's V8 memory cage). Run `npm run test:mirror` to verify the full suite (including live WinRT async/OCR and WinUI 3 tests) with external ArrayBuffers disabled.
 
 ## CI and publishing
 

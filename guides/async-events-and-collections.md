@@ -8,14 +8,14 @@ title: Async, events and collections
 
 Every generated method returning a WinRT async interface resolves to a standard JavaScript `Promise`:
 
-- `IAsyncAction` → `awaitWinRTAction(addr, timeoutMs?)` → `Promise<void>`
-- `IAsyncOperation<T>` → `awaitWinRTAsync(addr, readResult, { completedHandlerIid, timeoutMs })` → `Promise<T>`
+- `IAsyncAction` → `awaitWinRTAction(addr, timeoutMsOrOptions?)` → `Promise<void>`
+- `IAsyncOperation<T>` → `awaitWinRTAsync(addr, readResult, { completedHandlerIid, timeoutMs, signal })` → `Promise<T>`
 - `IAsyncOperationWithProgress<T, P>` → `awaitWinRTAsyncWithProgress(...)` → `Promise<T>`
 - `IAsyncActionWithProgress<P>` → `awaitWinRTActionWithProgress(...)` → `Promise<void>`
 
-When `completedHandlerIid` is provided (always emitted by the code generator), `@node-ctypes/winrt` attaches a free-threaded `COMObject` implementing `[CompletedHandler, IAgileObject]` via `put_Completed` — **zero polling**, keeping Node.js's event loop completely idle until WinRT signals completion. Handler classes are cached per `InterfaceDef` (`WeakMap`) so repeated async calls reuse a single native vtable and libffi closure set.
+When `completedHandlerIid` is provided (always emitted by the code generator), `@node-ctypes/windows` attaches a free-threaded `COMObject` implementing `[CompletedHandler, IAgileObject]` (with the Windows Free-Threaded Marshaler via `enableFreeThreadedMarshaler()`) via `put_Completed` — **zero polling**, keeping Node.js's event loop completely idle until WinRT signals completion. Handler classes are cached per `InterfaceDef` (`WeakMap`) so repeated async calls reuse a single native vtable and libffi closure set.
 
-On settlement (success, cancellation, error or timeout), `IAsyncInfo::Close()` and `Release()` run automatically.
+Pass `{ signal }` (an `AbortSignal`) to cancel a pending operation cooperatively via `IAsyncInfo::Cancel()`. On `AsyncStatus.Error`, `GetResults()` runs first so WinRT originates `IRestrictedErrorInfo`, populating `COMError.details.restrictedDescription` automatically via `@node-ctypes/comtypes`. On settlement (success, cancellation, error or timeout), `IAsyncInfo::Close()` and `Release()` run automatically.
 
 ## Events and WinRT delegates
 
@@ -43,10 +43,25 @@ using subscription = watcher.onReceived((_sender, args) => {
 - **`IReference<T>`**: unwrapped to `T | null` via `readReference`.
 - **Byte arrays**: `PassArray` / `FillArray` accept any `Uint8Array` / `Buffer`; `ReceiveArray` copies bytes out and frees WinRT's `CoTaskMemAlloc` buffer via `takeCoTaskMemBytes`.
 
-## Disposal and `WinRTObject`
+## Boxing and unboxing (`PropertyValue`)
+
+WinRT APIs typed as `Object` (`IInspectable*`) — such as `Button.content`, `FrameworkElement.tag`, `PropertySet`, and `ResourceDictionary` — expect boxed `Windows.Foundation.IPropertyValue` instances for primitives and value types:
+
+```typescript
+import { boxString, boxValue, getPropertyType, PropertyType, unboxValue } from "@node-ctypes/windows";
+
+using boxed = boxValue("Click me"); // or boxString("Click me"), boxInt32(42), boxDateTime(new Date()), boxRect(...)
+console.log(getPropertyType(boxed) === PropertyType.String); // true
+console.log(unboxValue(boxed)); // "Click me"
+```
+
+`boxValue()` handles `string`, `boolean`, `number` (`Int32` / `Double`), `bigint` (`Int64` / `UInt64`), `Date` (`DateTime`), `GUID`, `WinRTObject` (`AddRef`), and `null`. Explicit typed helpers (`boxUInt8`, `boxInt16`, `boxUInt16`, `boxInt32`, `boxUInt32`, `boxInt64`, `boxUInt64`, `boxSingle`, `boxDouble`, `boxBoolean`, `boxString`, `boxGuid`, `boxDateTime`, `boxTimeSpan`, `boxPoint`, `boxSize`, `boxRect`) force an exact `PropertyType`. `unboxValue()` decodes any `IPropertyValue` back to JavaScript and returns non-`IPropertyValue` WinRT objects unchanged.
+
+## Disposal, weak references and `WinRTObject`
 
 Every projected WinRT runtime class extends `WinRTObject`, which implements `Disposable`:
 
 - `using obj = ...` (or `obj.dispose()`) calls `IClosable::Close()` when supported (via zero-exception `tryQueryInterface(IClosable)`), then releases the COM reference.
 - `obj.as(SubClass)` / `obj.tryAs(SubClass)` perform typed `QueryInterface` casts (for example casting `FrameworkElement.findName("MySlider")` to `Slider`).
+- `obj.asWeak()` / `obj.tryAsWeak()` obtain a `Disposable` `WinRTWeakRef<T>` via `IWeakReferenceSource`: call `weak.resolve()` (or `weak.resolveAs(SubClass)`) to obtain a strong reference while the target is still alive, or `null` once its reference count has reached zero.
 - `obj.getRuntimeClassName()` calls `IInspectable::GetRuntimeClassName`.
