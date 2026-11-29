@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
 import { pathToFileURL } from "node:url";
-import { comtypes, ctypes, defaultWin32WinMdPath, Win32MdStore, writeWin32NamespaceModules } from "../../dist/win32/index.js";
+import { comtypes, ctypes, defaultWin32WinMdPath, implementCOM, Win32MdStore, writeWin32NamespaceModules } from "../../dist/win32/index.js";
 
 const win32Path = defaultWin32WinMdPath();
 const skipWin32 = process.platform !== "win32" || !win32Path;
@@ -24,6 +24,8 @@ describe("Win32 codegen live Windows execution", { skip: skipWin32 }, () => {
           "Windows.Win32.System.Threading",
           "Windows.Win32.UI.WindowsAndMessaging",
           "Windows.Win32.UI.Input.KeyboardAndMouse",
+          "Windows.Win32.Devices.Communication",
+          "Windows.Win32.Media.Audio",
           "Windows.Win32.Graphics.Gdi",
           "Windows.Win32.Graphics.Imaging",
           "Windows.Win32.Graphics.Direct2D.Common",
@@ -36,8 +38,10 @@ describe("Win32 codegen live Windows execution", { skip: skipWin32 }, () => {
           includeTypes: {
             "Windows.Win32.Foundation": ["RECT", "HWND"],
             "Windows.Win32.System.Threading": ["GetCurrentProcessId", "GetCurrentThreadId"],
-            "Windows.Win32.UI.WindowsAndMessaging": ["GetSystemMetrics", "GetDesktopWindow", "GetWindowRect", "SYSTEM_METRICS_INDEX"],
+            "Windows.Win32.UI.WindowsAndMessaging": ["GetSystemMetrics", "GetDesktopWindow", "GetWindowRect", "EnumWindows", "WNDENUMPROC", "SYSTEM_METRICS_INDEX"],
             "Windows.Win32.UI.Input.KeyboardAndMouse": ["INPUT", "INPUT_TYPE"],
+            "Windows.Win32.Devices.Communication": ["DCB"],
+            "Windows.Win32.Media.Audio": ["PKEY_AudioEndpoint_FormFactor"],
             "Windows.Win32.Graphics.Gdi": ["LOGFONTW"],
             "Windows.Win32.Graphics.Imaging": ["CLSID_WICImagingFactory", "GUID_WICPixelFormat32bppPBGRA", "WICBitmapCreateCacheOption", "IWICImagingFactory", "IWICBitmap"],
             "Windows.Win32.Graphics.Direct2D.Common": ["D2D1_COLOR_F", "D2D1_PIXEL_FORMAT", "D2D_SIZE_F", "D2D_SIZE_U", "D2D1_ALPHA_MODE"],
@@ -53,24 +57,35 @@ describe("Win32 codegen live Windows execution", { skip: skipWin32 }, () => {
               "ID2D1SolidColorBrush",
               "ID2D1Bitmap",
             ],
-            "Windows.Win32.UI.Accessibility": ["CUIAutomation8", "IUIAutomation", "IUIAutomationElement", "UIA_PROPERTY_ID"],
+            "Windows.Win32.UI.Accessibility": ["CUIAutomation8", "IUIAutomation", "IUIAutomationElement", "IUIAutomationFocusChangedEventHandler", "UIA_PROPERTY_ID"],
           },
         },
       );
-      assert.equal(files.length, 9);
+      assert.equal(files.length, 11);
 
       const foundation = (await import(pathToFileURL(join(tempDir, "Windows.Win32.Foundation.ts")).href)) as {
         RECT: new () => ctypes.Structure & { left: number; top: number; right: number; bottom: number };
       };
       const threading = (await import(pathToFileURL(join(tempDir, "Windows.Win32.System.Threading.ts")).href)) as {
-        GetCurrentProcessId: (() => number) & { async(): Promise<number> };
-        GetCurrentThreadId: (() => number) & { async(): Promise<number> };
+        GetCurrentProcessId: (() => number) & { async(): Promise<number>; callOn(target: ctypes.ExecutorTarget): Promise<number> };
+        GetCurrentThreadId: (() => number) & { async(): Promise<number>; callOn(target: ctypes.ExecutorTarget): Promise<number> };
       };
       const wm = (await import(pathToFileURL(join(tempDir, "Windows.Win32.UI.WindowsAndMessaging.ts")).href)) as {
-        GetSystemMetrics: ((idx: number) => number) & { async(idx: number): Promise<number> };
+        GetSystemMetrics: ((idx: number) => number) & { async(idx: number): Promise<number>; callOn(target: ctypes.ExecutorTarget, idx: number): Promise<number> };
         GetDesktopWindow: () => bigint | null;
-        GetWindowRect: ((hwnd: bigint | null, rect: unknown) => number) & { async(hwnd: bigint | null, rect: unknown): Promise<number> };
+        GetWindowRect: ((hwnd: bigint | null, rect: unknown) => number) & {
+          async(hwnd: bigint | null, rect: unknown): Promise<number>;
+          callOn(target: ctypes.ExecutorTarget, hwnd: bigint | null, rect: unknown): Promise<number>;
+        };
+        EnumWindows: (cb: unknown, lParam: bigint) => number;
+        WNDENUMPROC: (fn: (hwnd: bigint | null, lParam: bigint) => number) => { readonly pointer: bigint; release(): void };
         SYSTEM_METRICS_INDEX: { readonly SM_CXSCREEN: number; readonly SM_CYSCREEN: number };
+      };
+      const comm = (await import(pathToFileURL(join(tempDir, "Windows.Win32.Devices.Communication.ts")).href)) as {
+        DCB: (new () => ctypes.Structure & { fBinary: number; fParity: number; fDtrControl: number }) & typeof ctypes.Structure;
+      };
+      const audio = (await import(pathToFileURL(join(tempDir, "Windows.Win32.Media.Audio.ts")).href)) as {
+        PKEY_AudioEndpoint_FormFactor: { readonly fmtid: comtypes.GUID; readonly pid: number };
       };
       const kbm = (await import(pathToFileURL(join(tempDir, "Windows.Win32.UI.Input.KeyboardAndMouse.ts")).href)) as {
         INPUT: typeof ctypes.Structure;
@@ -103,6 +118,7 @@ describe("Win32 codegen live Windows execution", { skip: skipWin32 }, () => {
       const acc = (await import(pathToFileURL(join(tempDir, "Windows.Win32.UI.Accessibility.ts")).href)) as {
         CUIAutomation8: comtypes.CoClass;
         IUIAutomation: comtypes.InterfaceDef;
+        IUIAutomationFocusChangedEventHandler: comtypes.InterfaceDef;
         UIA_PROPERTY_ID: { readonly UIA_NamePropertyId: number };
       };
 
@@ -130,9 +146,67 @@ describe("Win32 codegen live Windows execution", { skip: skipWin32 }, () => {
       assert.equal(rectAsync.right, rect.right);
       assert.equal(rectAsync.bottom, rect.bottom);
 
-      // 3. Exact native struct/union/fixed-array ABI sizes on Windows
+      // 2b. Dedicated Executor (.callOn + thread affinity + AbortSignal)
+      const exec = new ctypes.Executor({ name: "win32-live-test" });
+      try {
+        assert.equal(await threading.GetCurrentProcessId.callOn(exec), process.pid);
+        const tid1 = await threading.GetCurrentThreadId.callOn(exec);
+        const tid2 = await threading.GetCurrentThreadId.callOn(exec);
+        assert.equal(tid1, tid2, "Executor callOn must preserve dedicated OS thread affinity");
+        const rectExec = new foundation.RECT();
+        assert.notEqual(await wm.GetWindowRect.callOn(exec, desktop, rectExec), 0);
+        assert.equal(rectExec.right, rect.right);
+        const ac = new AbortController();
+        ac.abort(new Error("aborted-callOn"));
+        await assert.rejects(threading.GetCurrentProcessId.callOn({ executor: exec, signal: ac.signal }), /aborted-callOn/);
+      } finally {
+        exec.close();
+      }
+
+      // 2c. Generated Win32 Callback (WNDENUMPROC + EnumWindows)
+      let seenWindows = 0;
+      let seenLParam = 0n;
+      const enumCb = wm.WNDENUMPROC((_hwnd, lParam) => {
+        seenWindows++;
+        seenLParam = lParam;
+        return seenWindows < 3 ? 1 : 0;
+      });
+      try {
+        wm.EnumWindows(enumCb, 0x1234n);
+        assert.ok(seenWindows >= 1 && seenWindows <= 3);
+        assert.equal(seenLParam, 0x1234n);
+      } finally {
+        enumCb.release();
+      }
+
+      // 3. Exact native struct/union/fixed-array/bitfield ABI sizes + PROPERTYKEY on Windows
       assert.equal(ctypes.sizeof(gdi.LOGFONTW), 92);
       assert.equal(ctypes.sizeof(kbm.INPUT), process.arch === "ia32" ? 28 : 40);
+      assert.equal(ctypes.sizeof(comm.DCB), 28);
+      const dcb = new comm.DCB();
+      dcb.fBinary = 1;
+      dcb.fParity = 1;
+      dcb.fDtrControl = 2; // bits 4..5
+      assert.equal(dcb.fBinary, 1);
+      assert.equal(dcb.fParity, 1);
+      assert.equal(dcb.fDtrControl, 2);
+      assert.equal(dcb._buffer.readUInt32LE(8), 0b10_00_11);
+      assert.equal(audio.PKEY_AudioEndpoint_FormFactor.fmtid.toString(), "{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E}");
+      assert.equal(audio.PKEY_AudioEndpoint_FormFactor.pid, 0);
+
+      // 3b. implementCOM() ergonomic COM server with IAgileObject + WeakReference
+      let focusCalls = 0;
+      const focusHandler = implementCOM([acc.IUIAutomationFocusChangedEventHandler], {
+        HandleFocusChangedEvent() {
+          focusCalls++;
+          return comtypes.S_OK;
+        },
+      });
+      using focusPtr = focusHandler.QueryInterface(acc.IUIAutomationFocusChangedEventHandler);
+      using agilePtr = focusPtr.QueryInterface(comtypes.IAgileObject);
+      assert.ok(agilePtr.address !== 0n);
+      await (focusPtr as unknown as { HandleFocusChangedEvent(sender: null): Promise<number> }).HandleFocusChangedEvent(null);
+      assert.equal(focusCalls, 1);
 
       // 4. High-level Direct2D + WIC COM interfaces generated from Windows.Win32.winmd (COMMETHOD + MSVC sret!)
       const factoryPtrBuf = Buffer.alloc(ctypes.sizeof(ctypes.c_void_p));

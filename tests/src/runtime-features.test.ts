@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { byref, c_int32, c_void_p, writeValue } from "node-ctypes";
-import { COMError, COMObject, COMPointer, E_ACCESSDENIED, GUID, IAgileObject as ComIAgileObject, IMarshal, IWeakReferenceSource, S_OK, sync } from "@node-ctypes/comtypes";
+import { COMError, COMObject, COMPointer, CoTaskMemFree, E_ACCESSDENIED, GUID, IAgileObject as ComIAgileObject, IMarshal, IWeakReferenceSource, S_OK, sync } from "@node-ctypes/comtypes";
 import {
   activateInstance,
   AsyncStatus,
@@ -34,11 +34,14 @@ import {
   IAsyncAction,
   IAsyncInfo,
   IAsyncOperationRaw,
+  IClosable,
   IInspectable,
+  implementWinRT,
   PropertyType,
   pumpWin32Messages,
   roInitialize,
   startWin32MessageLoop,
+  TrustLevel,
   unboxValue,
   waitAndPumpWin32Messages,
   winRTDateTimeToDate,
@@ -328,5 +331,48 @@ describe("WinRT runtime features (comtypes 0.4 integration, WeakRef, PropertyVal
     // Idempotent stop
     loop.stop();
     void getActivationFactory;
+  });
+
+  it("implements custom WinRT interfaces via implementWinRT() with IInspectable, IAgileObject, and WeakRef", () => {
+    let closed = false;
+    const impl = implementWinRT(
+      [IClosable],
+      {
+        Close() {
+          closed = true;
+          return S_OK;
+        },
+      },
+      { className: "NodeWindows.TestClosable", trustLevel: TrustLevel.PartialTrust },
+    );
+
+    using obj = impl.toWinRTObject();
+    assert.equal(obj.getRuntimeClassName(), "NodeWindows.TestClosable");
+
+    // Verify IInspectable::GetTrustLevel & GetIids
+    using insp = obj.queryInterface(IInspectable);
+    const trustOut = new c_int32(-1);
+    sync(insp).GetTrustLevel(byref(trustOut));
+    assert.equal(trustOut.value, TrustLevel.PartialTrust);
+
+    const countOut = new c_int32(0);
+    const iidsPtrOut = new c_void_p(0n);
+    sync(insp).GetIids(byref(countOut), byref(iidsPtrOut));
+    assert.equal(countOut.value, 1);
+    assert.ok(iidsPtrOut.value && iidsPtrOut.value !== 0n);
+    CoTaskMemFree(iidsPtrOut.value);
+
+    // Agile + WeakRef support
+    using agile = obj.queryInterface(IAgileObject);
+    assert.ok(agile.address !== 0n);
+    using weak = obj.asWeak();
+    using upgraded = weak.resolve();
+    assert.ok(upgraded);
+    assert.equal(upgraded.getRuntimeClassName(), "NodeWindows.TestClosable");
+
+    // Custom WinRT interface method dispatch (IClosable::Close)
+    using closable = obj.queryInterface(IClosable);
+    sync(closable).Close();
+    assert.equal(closed, true);
   });
 });

@@ -76,6 +76,9 @@ export type { WindowsAppRuntimeBootstrapOptions, WindowsAppRuntimeHandle, Window
 export { queryWinRTArgPointer, unwrapWinRTPointer, WinRTObject, WinRTWeakRef } from "./runtime/object.ts";
 export type { MarshalledWinRTPointer } from "./runtime/object.ts";
 
+export { implementWinRT, TrustLevel } from "./runtime/implement.ts";
+export type { ImplementWinRTOptions, TrustLevelValue, WinRTImplementation } from "./runtime/implement.ts";
+
 export {
   boxBoolean,
   boxDateTime,

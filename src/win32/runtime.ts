@@ -1,12 +1,75 @@
 import { c_int, c_ssize_t, c_uint, c_void_p, CDLL, Structure, Union, WinDLL } from "node-ctypes";
 import type { ExecutorTarget } from "node-ctypes";
-import { pumpMessages, startMessagePump, waitAndPumpMessages } from "@node-ctypes/comtypes";
+import { COMObject, GUID, IAgileObject, IWeakReferenceSource, pumpMessages, startMessagePump, waitAndPumpMessages } from "@node-ctypes/comtypes";
+import type { InterfaceDef, Threading } from "@node-ctypes/comtypes";
 
 /** Bound native Win32 FFI function supporting sync, libuv threadpool (`callAsync`), and `Executor` (`callOn`) calls. */
 export type Win32BoundFunction = ((...args: any[]) => any) & {
   callAsync(...args: any[]): Promise<any>;
   callOn(target: ExecutorTarget, ...args: any[]): Promise<any>;
 };
+
+/** Composite Win32 `PROPERTYKEY` / `DEVPROPKEY` constant (`{ fmtid: GUID, pid: number }`). */
+export interface Win32PropertyKey {
+  readonly fmtid: GUID;
+  readonly pid: number;
+}
+
+/** Argument accepted by Win32 P/Invoke callback parameters (a `WINFUNCTYPE`/`CFUNCTYPE` callback, raw pointer, or `null`). */
+export type Win32CallbackArg = { readonly pointer: bigint } | bigint | null;
+
+/** Options for {@link implementCOM}. */
+export interface ImplementCOMOptions {
+  /** Threading model for COM callbacks (`"free"` for MTA, `"apartment"` for STA; default `"free"`). */
+  readonly threading?: Threading;
+  /** Aggregate the Windows Free-Threaded Marshaler and expose `IAgileObject` (default `true` when `threading === "free"`). */
+  readonly agile?: boolean;
+  /** Optional debug name for the generated `COMObject` subclass. */
+  readonly name?: string;
+}
+
+const comImplClassCache = new Map<string, new (impl: Record<string, unknown>) => COMObject>();
+
+function getOrCreateComImplClass(interfaces: readonly InterfaceDef<any>[], threading: Threading, agile: boolean, name: string): new (impl: Record<string, unknown>) => COMObject {
+  const effectiveInterfaces = [...interfaces];
+  if (agile && !effectiveInterfaces.includes(IAgileObject)) effectiveInterfaces.push(IAgileObject);
+  if (!effectiveInterfaces.includes(IWeakReferenceSource)) effectiveInterfaces.push(IWeakReferenceSource);
+  const key = `${threading}|${agile ? 1 : 0}|${effectiveInterfaces.map((i) => i.iid.toString()).join(",")}`;
+  let Cls = comImplClassCache.get(key);
+  if (!Cls) {
+    class DynamicComImpl extends COMObject {
+      static override _com_interfaces_ = effectiveInterfaces;
+      static override _threading_ = threading;
+
+      constructor(methods: Record<string, unknown>) {
+        super();
+        Object.assign(this, methods);
+        if (agile) this.enableFreeThreadedMarshaler();
+      }
+    }
+    Object.defineProperty(DynamicComImpl, "name", { value: name });
+    Cls = DynamicComImpl;
+    comImplClassCache.set(key, Cls);
+  }
+  return Cls;
+}
+
+/**
+ * Create a live COM object implementing one or more Win32/COM interfaces in
+ * TypeScript (the `@node-ctypes/windows` counterpart to `windows-rs`'s `#[implement(...)]`).
+ *
+ * Built on `@node-ctypes/comtypes`'s `COMObject` — supports STA/MTA threading,
+ * `IAgileObject` + Free-Threaded Marshaler (`agile: true`), and `IWeakReferenceSource`
+ * (`GetWeakReference()`).
+ */
+export function implementCOM<const Ifaces extends readonly [InterfaceDef<any>, ...InterfaceDef<any>[]]>(interfaces: Ifaces, methods: Record<string, (...args: any[]) => any>, options: ImplementCOMOptions = {}): COMObject {
+  if (!interfaces.length) throw new TypeError("implementCOM requires at least one COM interface");
+  const threading = options.threading ?? "free";
+  const agile = options.agile ?? threading === "free";
+  const name = options.name ?? `COMImpl(${interfaces.map((i) => i.name).join(",")})`;
+  const Cls = getOrCreateComImplClass(interfaces, threading, agile, name);
+  return new Cls(methods);
+}
 
 const dllCache = new Map<string, CDLL>();
 
@@ -25,11 +88,16 @@ export function loadWin32Dll(name: string, abi: "winapi" | "cdecl" = "winapi", u
 }
 
 /**
- * Unwrap a `node-ctypes` `Structure` or `Union` instance (including `GUID`) to its
- * backing `Buffer` when passed to a Win32 `c_void_p` pointer parameter.
+ * Unwrap a `node-ctypes` `Structure`, `Union` (including `GUID`), or callback
+ * (`WINFUNCTYPE` / `CFUNCTYPE`) to its native buffer or pointer address when
+ * passed to a Win32 `c_void_p` parameter.
  */
 export function unwrapWin32Pointer(value: unknown): unknown {
-  return value instanceof Structure || value instanceof Union ? value._buffer : value;
+  if (value instanceof Structure || value instanceof Union) return value._buffer;
+  if ((typeof value === "function" || (typeof value === "object" && value !== null)) && "pointer" in value && typeof (value as { pointer: unknown }).pointer === "bigint") {
+    return (value as { pointer: bigint }).pointer;
+  }
+  return value;
 }
 
 /**

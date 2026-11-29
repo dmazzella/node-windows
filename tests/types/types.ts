@@ -1,4 +1,22 @@
-import type { AwaitAsyncOptions, FetchWin32MetadataOptions, GenerateOptions, GenerateWin32Options, PropertyTypeValue, Win32Arch, Win32MdStore, WinMdStore, WinRTObject, WinRTWeakRef } from "../../dist/index.js";
+import type {
+  AwaitAsyncOptions,
+  FetchWin32MetadataOptions,
+  GenerateOptions,
+  GenerateWin32Options,
+  ImplementCOMOptions,
+  ImplementWinRTOptions,
+  PropertyTypeValue,
+  TrustLevelValue,
+  Win32Arch,
+  Win32Bitfield,
+  Win32CallbackArg,
+  Win32MdStore,
+  Win32PropertyKey,
+  WinMdStore,
+  WinRTImplementation,
+  WinRTObject,
+  WinRTWeakRef,
+} from "../../dist/index.js";
 import {
   asyncOperationPiid,
   boxString,
@@ -10,7 +28,10 @@ import {
   generateNamespaceModule,
   generateWin32NamespaceModule,
   getPropertyType,
+  implementCOM,
+  implementWinRT,
   PropertyType,
+  TrustLevel,
   typedEventHandlerPiid,
   unboxValue,
 } from "../../dist/index.js";
@@ -35,6 +56,13 @@ export function typeCheck(store: WinMdStore, win32: Win32MdStore, obj: WinRTObje
   const _w32Path: string | null = defaultWin32WinMdPath();
   const _fetchOpts: FetchWin32MetadataOptions = { force: false };
   const _w32Code: string = generateWin32NamespaceModule(win32, "Windows.Win32.System.Threading", w32Opts);
+  const _comOpts: ImplementCOMOptions = { threading: "free", agile: true };
+  const _winrtOpts: ImplementWinRTOptions = { className: "Test", trustLevel: TrustLevel.BaseTrust };
+  const _tl: TrustLevelValue = TrustLevel.FullTrust;
+  const _cbArg: Win32CallbackArg = null;
+  const _bf: Win32Bitfield | null = null;
+  const _pk: Win32PropertyKey | null = null;
+  const _impl: WinRTImplementation | null = null;
   void [
     _a,
     _b,
@@ -59,6 +87,15 @@ export function typeCheck(store: WinMdStore, win32: Win32MdStore, obj: WinRTObje
     loadWin32Dll,
     unwrapWin32Pointer,
     WinRTObjectSub,
+    implementCOM,
+    implementWinRT,
+    _comOpts,
+    _winrtOpts,
+    _tl,
+    _cbArg,
+    _bf,
+    _pk,
+    _impl,
   ];
   return generateNamespaceModule(store, "Windows.Media.Ocr", opts);
 }

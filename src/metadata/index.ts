@@ -10,6 +10,7 @@ export type { FetchWin32MetadataOptions } from "../win32/fetch.ts";
 export { defaultWin32Arch, Win32ArchFlag, Win32MdStore } from "../win32/metadata.ts";
 export type {
   Win32Arch,
+  Win32Bitfield,
   Win32CoClassDef,
   Win32ComInterfaceDef,
   Win32ComMethod,

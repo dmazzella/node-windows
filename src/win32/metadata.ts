@@ -67,6 +67,8 @@ export interface Win32ConstantDef {
   readonly type: Win32TypeRef;
   readonly value: number | bigint | string;
   readonly isGuid?: boolean;
+  /** Present for composite `PROPERTYKEY` / `DEVPROPKEY` constants (`{fmtid}, pid`). */
+  readonly propertyKey?: { readonly fmtid: string; readonly pid: number };
 }
 
 export interface Win32EnumDef {
@@ -91,11 +93,19 @@ export interface Win32TypedefDef {
   readonly isHresult: boolean;
 }
 
+export interface Win32Bitfield {
+  readonly name: string;
+  readonly offset: number;
+  readonly length: number;
+}
+
 export interface Win32StructField {
   readonly name: string;
   readonly type: Win32TypeRef;
   /** Explicit byte offset from `FieldLayout` table when `isExplicitLayout` is true. */
   readonly offset: number | null;
+  /** Bitfield members attached via `[NativeBitfieldAttribute]` on this backing integer field. */
+  readonly bitfields?: readonly Win32Bitfield[];
 }
 
 export interface Win32StructDef {
@@ -117,6 +127,7 @@ export interface Win32DelegateDef {
   readonly namespace: string;
   readonly name: string;
   readonly fullName: string;
+  readonly callingConvention: "winapi" | "cdecl";
   readonly returnType: Win32TypeRef;
   readonly params: readonly Win32Param[];
   readonly archMask: number;
@@ -235,6 +246,18 @@ function readConstantBlob(elemType: number, blob: Buffer): number | bigint | str
 function parseFirstStringAttr(blob: Buffer): string | null {
   if (blob.length < 3 || blob.readUInt16LE(0) !== 0x0001) return null;
   return new BlobReader(blob, 2).readSerString();
+}
+
+function parsePropertyKeyConstant(text: string): { readonly fmtid: string; readonly pid: number } | null {
+  const m = /^\{\s*(-?\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\}\s*,\s*(\d+)\s*$/.exec(text.trim());
+  if (!m) return null;
+  const d1 = (Number(m[1]) >>> 0).toString(16).padStart(8, "0").toUpperCase();
+  const d2 = (Number(m[2]) & 0xffff).toString(16).padStart(4, "0").toUpperCase();
+  const d3 = (Number(m[3]) & 0xffff).toString(16).padStart(4, "0").toUpperCase();
+  const hexByte = (s: string) => (Number(s) & 0xff).toString(16).padStart(2, "0").toUpperCase();
+  const b01 = `${hexByte(m[4])}${hexByte(m[5])}`;
+  const b27 = `${hexByte(m[6])}${hexByte(m[7])}${hexByte(m[8])}${hexByte(m[9])}${hexByte(m[10])}${hexByte(m[11])}`;
+  return { fmtid: `{${d1}-${d2}-${d3}-${b01}-${b27}}`, pid: Number(m[12]) >>> 0 };
 }
 
 /**
@@ -621,6 +644,15 @@ export class Win32MdStore {
     if (baseName === "System.MulticastDelegate" || baseName === "System.Delegate") {
       let returnType: Win32TypeRef = { kind: "void" };
       let params: Win32Param[] = [];
+      let callingConvention: "winapi" | "cdecl" = "winapi";
+      const tdAttrs = this.#attrsByParent.get(`${TableId.TypeDef}:${row}`);
+      if (tdAttrs) {
+        for (const ca of tdAttrs) {
+          if (this.#getAttrName(ca).endsWith(".UnmanagedFunctionPointerAttribute") && ca.value.length >= 6 && ca.value.readUInt16LE(0) === 0x0001) {
+            if (ca.value.readInt32LE(2) === 2) callingConvention = "cdecl";
+          }
+        }
+      }
       for (let mRow = mStart; mRow < mEnd; mRow++) {
         const md = f.getMethodDef(mRow);
         if (md.name === "Invoke") {
@@ -630,7 +662,7 @@ export class Win32MdStore {
           break;
         }
       }
-      return { kind: "delegate", namespace: td.namespace, name: td.name, fullName, returnType, params, archMask };
+      return { kind: "delegate", namespace: td.namespace, name: td.name, fullName, callingConvention, returnType, params, archMask };
     }
 
     // 3. COM Interface
@@ -678,7 +710,23 @@ export class Win32MdStore {
         const fld = f.getField(fRow);
         if ((fld.flags & (FIELD_STATIC | FIELD_LITERAL)) !== 0) continue;
         const offset = isExplicitLayout ? (this.#fieldLayoutByField.get(fRow) ?? 0) : null;
-        fields.push({ name: fld.name, type: this.#resolveSigType(decodeFieldSig(fld.signature)), offset });
+        const fieldAttrs = this.#attrsByParent.get(`${TableId.Field}:${fRow}`);
+        let bitfields: Win32Bitfield[] | undefined;
+        if (fieldAttrs) {
+          for (const ca of fieldAttrs) {
+            if (this.#getAttrName(ca).endsWith(".NativeBitfieldAttribute") && ca.value.length >= 19 && ca.value.readUInt16LE(0) === 0x0001) {
+              const br = new BlobReader(ca.value, 2);
+              const bfName = br.readSerString();
+              const bfOffset = Number(br.readI64());
+              const bfLen = Number(br.readI64());
+              if (bfName && bfLen > 0) {
+                (bitfields ??= []).push({ name: bfName, offset: bfOffset, length: bfLen });
+              }
+            }
+          }
+          if (bitfields) bitfields.sort((a, b) => a.offset - b.offset);
+        }
+        fields.push({ name: fld.name, type: this.#resolveSigType(decodeFieldSig(fld.signature)), offset, bitfields });
       }
       if (fields.length === 0) {
         const clsid = this.#guidFor(TableId.TypeDef, row);
@@ -817,11 +865,15 @@ export class Win32MdStore {
               if (this.#getAttrName(ca).endsWith(".ConstantAttribute")) {
                 const text = parseFirstStringAttr(ca.value);
                 if (text !== null) {
-                  // Only emit simple integer/string [ConstantAttribute] values; compound struct literals like PROPERTYKEY are skipped unless numeric.
                   if (/^-?\d+$/.test(text.trim())) {
                     const n = BigInt(text.trim());
                     const fitsNum = n >= -2147483648n && n <= 4294967295n;
                     constants.push({ kind: "constant", namespace, name: fld.name, type: fieldType, value: fitsNum ? Number(n) : n });
+                  } else {
+                    const pkey = parsePropertyKeyConstant(text);
+                    if (pkey) {
+                      constants.push({ kind: "constant", namespace, name: fld.name, type: fieldType, value: `${pkey.fmtid}, ${pkey.pid}`, propertyKey: pkey });
+                    }
                   }
                 }
               }
