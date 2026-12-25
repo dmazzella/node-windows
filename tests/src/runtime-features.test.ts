@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { resolve } from "node:path";
 import { describe, it } from "node:test";
-import { byref, c_int32, c_void_p, writeValue } from "node-ctypes";
-import { COMError, COMObject, COMPointer, CoTaskMemFree, E_ACCESSDENIED, GUID, IAgileObject as ComIAgileObject, IMarshal, IWeakReferenceSource, S_OK, sync } from "@node-ctypes/comtypes";
+import { addressof, array, byref, c_bool, c_char_p, c_double, c_float, c_int32, c_uint16, c_uint32, c_uint64, c_uint8, c_void_p, c_wchar_p, create_string_buffer, create_unicode_buffer, memmove, sizeof, Structure, WINFUNCTYPE, writeValue } from "node-ctypes";
+import { COMError, COMInterface, COMObject, COMPointer, CoTaskMemFree, E_ACCESSDENIED, GUID, HRESULT, IAgileObject as ComIAgileObject, IMarshal, IUnknown, IWeakReferenceSource, S_OK, STDMETHOD, sync } from "@node-ctypes/comtypes";
 import {
   activateInstance,
   AsyncStatus,
   awaitWinRTAction,
   awaitWinRTAsync,
   boxBoolean,
+  boxChar16,
+  boxCustomReference,
   boxDateTime,
   boxDouble,
   boxGuid,
@@ -25,9 +29,16 @@ import {
   boxUInt64,
   boxUInt8,
   boxValue,
+  composeWinRTClass,
+  computePiid,
   createDelegateHandler,
+  createHString,
+  createStaExecutor,
   createTypedEventHandler,
+  createWinRTDelegate,
   dateToWinRTDateTime,
+  deleteHString,
+  duplicateHString,
   getActivationFactory,
   getPropertyType,
   IAgileObject,
@@ -37,15 +48,38 @@ import {
   IClosable,
   IInspectable,
   implementWinRT,
+  IPropertyValue,
+  IReferenceRaw,
+  iterateVectorView,
+  IVectorViewRaw,
+  loadWin32Dll,
+  mapIterablePiid,
+  mapPiid,
+  marshalInspectableArg,
+  marshalReferenceArg,
+  pinterfaceSignature,
   PropertyType,
   pumpWin32Messages,
+  queryWinRTArgPointer,
+  readAndDeleteHString,
+  readReference,
+  readVectorView,
+  referencePiid,
   roInitialize,
   startWin32MessageLoop,
   TrustLevel,
   unboxValue,
+  unwrapWin32AnsiString,
+  unwrapWin32OutAnsiString,
+  unwrapWin32WideString,
   waitAndPumpWin32Messages,
+  WINRT_GENERIC_GUIDS,
+  Win32Structure,
   winRTDateTimeToDate,
   WinRTObject,
+  WinRTStruct,
+  wrapMap,
+  wrapVector,
 } from "../../dist/index.js";
 
 const skip = process.platform !== "win32" && "WinRT requires Windows";
@@ -374,5 +408,751 @@ describe("WinRT runtime features (comtypes 0.4 integration, WeakRef, PropertyVal
     using closable = obj.queryInterface(IClosable);
     sync(closable).Close();
     assert.equal(closed, true);
+  });
+
+  it("auto-boxes WinRT Object and IReference<T> (scalars, Char16, custom enums/structs) and preserves raw 0n pointers", () => {
+    roInitialize();
+
+    // 1. marshalInspectableArg: null/undefined/0n pass as NULL without boxing; small/negative scalar bigints reject with RangeError; scalars box cleanly
+    assert.deepEqual(marshalInspectableArg(null), { ptr: 0n, owned: null });
+    assert.deepEqual(marshalInspectableArg(undefined), { ptr: 0n, owned: null });
+    assert.deepEqual(marshalInspectableArg(0n), { ptr: 0n, owned: null });
+    assert.throws(() => marshalInspectableArg(1024n), RangeError);
+    assert.throws(() => marshalInspectableArg(-1n), RangeError);
+
+    {
+      using ch = boxChar16("A");
+      assert.equal(getPropertyType(ch), PropertyType.Char16);
+      assert.equal(unboxValue(ch), "A");
+    }
+
+    {
+      const mStr = marshalInspectableArg("AutoBoxed");
+      assert.ok(mStr.ptr !== 0n && mStr.owned !== null);
+      try {
+        assert.equal(unboxValue(mStr.owned), "AutoBoxed");
+      } finally {
+        mStr.owned.Release();
+      }
+    }
+
+    // 2. marshalReferenceArg: native PropertyValue IReference<Boolean> + custom struct IReference<T>
+    const boolRefPiid = referencePiid("b1");
+    {
+      assert.deepEqual(marshalReferenceArg(null, boolRefPiid, (v: boolean) => boxBoolean(v)), { ptr: 0n, owned: null });
+      const mBool = marshalReferenceArg(true, boolRefPiid, (v: boolean) => boxBoolean(v));
+      assert.ok(mBool.ptr !== 0n && mBool.owned !== null);
+      // Detach ownership into readReference to verify exact IReference<bool>::get_Value ABI slot!
+      const val = readReference(mBool.owned.detach(), (ref) => {
+        const out = new c_int32(0);
+        sync(ref).get_Value(byref(out));
+        return (out.value & 0xff) !== 0;
+      });
+      assert.equal(val, true);
+    }
+
+    // Custom enum IReference<T> via boxCustomReference (including IPropertyValue contract & E_POINTER check)
+    const enumRefPiid = referencePiid("enum(Test.MyEnum;i4)");
+    {
+      assert.deepEqual(marshalReferenceArg(0n, enumRefPiid, () => boxInt32(0)), { ptr: 0n, owned: null });
+      assert.throws(() => marshalReferenceArg(42n, enumRefPiid, () => boxInt32(0)), RangeError);
+
+      const mEnum = marshalReferenceArg(77, enumRefPiid, (v: number) => boxCustomReference(enumRefPiid, (out) => writeValue(out, c_int32, v)));
+      assert.ok(mEnum.ptr !== 0n && mEnum.owned !== null);
+      {
+        assert.equal(IPropertyValue.allMethods.length, 45, "IPropertyValue must expose all 45 ABI vtable slots (6 base + 39 methods)");
+        using pv = mEnum.owned.QueryInterface(IPropertyValue);
+        const tBox = new c_int32(-1);
+        sync(pv).get_Type(byref(tBox));
+        assert.equal(tBox.value, PropertyType.OtherType);
+        const numBox = new c_uint8(1);
+        sync(pv).get_IsNumericScalar(byref(numBox));
+        assert.equal(numBox.value, 0);
+        // Null out-pointer returns E_POINTER (-2147467261)
+        assert.throws(() => sync(pv).get_Type(0n), (err: unknown) => err instanceof COMError && err.hresult === -2147467261);
+        // Trailing array slots (slots 26..44, including final slot 44 GetRectArray) return TYPE_E_TYPEMISMATCH (-2147316576) / E_POINTER
+        const arrLen = new c_uint32(99);
+        const arrData = new c_void_p(123n);
+        assert.throws(
+          () => sync(pv).GetUInt8Array(byref(arrLen), byref(arrData)),
+          (err: unknown) => err instanceof COMError && err.hresult === -2147316576,
+        );
+        assert.equal(arrLen.value, 0);
+        assert.equal(arrData.value, null);
+        assert.throws(
+          () => sync(pv).GetRectArray(byref(arrLen), byref(arrData)),
+          (err: unknown) => err instanceof COMError && err.hresult === -2147316576,
+        );
+        assert.throws(
+          () => sync(pv).GetRectArray(0n, 0n),
+          (err: unknown) => err instanceof COMError && err.hresult === -2147467261,
+        );
+      }
+      const val = readReference(mEnum.owned.detach(), (ref) => {
+        const out = new c_int32(0);
+        sync(ref).get_Value(byref(out));
+        return Number(out.value);
+      });
+      assert.equal(val, 77);
+    }
+  });
+
+  it("handles wrapVector / wrapMap ownership safely across WinRTObject, COMPointer, MarshalledWinRTPointer, and PropertySet", () => {
+    roInitialize();
+
+    // Live Windows.Foundation.Collections.PropertySet implements IMap<string, Object>
+    using propSet = new WinRTObject(activateInstance("Windows.Foundation.Collections.PropertySet"));
+    const imapPiid = mapPiid("string", "cinterface(IInspectable)");
+    const iterPiid = mapIterablePiid("string", "cinterface(IInspectable)");
+
+    using map = wrapMap<string, unknown, string, string | number | boolean>(
+      propSet,
+      c_void_p,
+      c_void_p,
+      iterPiid,
+      (key, invoke) => {
+        using boxedKey = boxString(key);
+        // Extract raw HSTRING via IPropertyValue::GetString? Even simpler: createHString via withHString!
+        // Here we pass HSTRING directly through IPropertyValue GetString for testing:
+        const pv = boxedKey.queryInterface({
+          ...IInspectable,
+        } as any);
+        pv.Release();
+        void invoke;
+      },
+      () => {},
+      () => null,
+      () => "",
+      () => null,
+      { iid: imapPiid },
+    );
+    assert.ok(map);
+    assert.equal(map.size, 0);
+
+    // Verify MarshalledWinRTPointer ownership transfer (both QI-owned and fast-path owned === null)
+    const qOwned = queryWinRTArgPointer(propSet, imapPiid);
+    assert.ok(qOwned.owned !== null);
+    using mapFromQi = wrapMap(qOwned, c_void_p, c_void_p, iterPiid, () => {}, () => {}, () => null, () => "", () => null);
+    assert.ok(mapFromQi);
+    // qOwned.owned was detached cleanly into mapFromQi so disposing both never double-releases!
+    assert.equal(qOwned.owned.released, true);
+
+    const qExact = queryWinRTArgPointer(propSet, imapPiid);
+    assert.ok(qExact.owned !== null);
+    using exactPtr = qExact.owned;
+    const qFast = queryWinRTArgPointer(exactPtr, imapPiid);
+    assert.equal(qFast.owned, null);
+    using mapFromFast = wrapMap(qFast, c_void_p, c_void_p, iterPiid, () => {}, () => {}, () => null, () => "", () => null);
+    assert.ok(mapFromFast);
+
+    // Verify wrapVector null safety
+    assert.equal(wrapVector(null, c_void_p, () => null, () => {}), null);
+    assert.equal(wrapVector(0n, c_void_p, () => null, () => {}), null);
+    void pinterfaceSignature;
+    void WINRT_GENERIC_GUIDS;
+    void computePiid;
+    void readAndDeleteHString;
+  });
+
+  it("waits without artificial 30s timeout by default in awaitWinRTAction while honoring explicit timeoutMs", async () => {
+    roInitialize();
+
+    class ControlledAsyncAction extends COMObject {
+      static _com_interfaces_ = [IAsyncAction, IAsyncInfo];
+      status: number = AsyncStatus.Started;
+      canceled = false;
+      closed = false;
+      handlerPtr = 0n;
+      get_Status(out: bigint | null): number {
+        if (out) writeValue(out, c_int32, this.status);
+        return S_OK;
+      }
+      put_Completed(handler: bigint | null): number {
+        this.handlerPtr = BigInt(handler ?? 0n);
+        return S_OK;
+      }
+      GetResults(): number {
+        return S_OK;
+      }
+      Cancel(): number {
+        this.canceled = true;
+        this.status = AsyncStatus.Canceled;
+        return S_OK;
+      }
+      Close(): number {
+        this.closed = true;
+        return S_OK;
+      }
+    }
+
+    // Explicit timeoutMs rejects and cancels cleanly
+    const timed = new ControlledAsyncAction();
+    await assert.rejects(awaitWinRTAction(timed.QueryInterface(IAsyncAction).detach(), { timeoutMs: 20 }), /timed out after 20ms/);
+    assert.equal(timed.canceled, true);
+    assert.equal(timed.closed, true);
+
+    // Large timeoutMs (> 0x7fffffff, 32-bit signed max) must NOT overflow setTimeout to 1ms
+    const hugeTimed = new ControlledAsyncAction();
+    const hugeCtrl = new AbortController();
+    const hugePromise = awaitWinRTAction(hugeTimed.QueryInterface(IAsyncAction).detach(), {
+      timeoutMs: 3_000_000_000,
+      signal: hugeCtrl.signal,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(hugeTimed.canceled, false, "timeoutMs > 0x7fffffff must not trigger premature 1ms timeout");
+    const abortErr = new Error("abort-huge-timer");
+    hugeCtrl.abort(abortErr);
+    await assert.rejects(hugePromise, (e: unknown) => e === abortErr);
+    assert.equal(hugeTimed.canceled, true);
+    assert.equal(hugeTimed.closed, true);
+  });
+
+  it("pins strings (including embedded NULs), buffers, and callbacks inside Win32Structure and supports STA executor & MAKEINTRESOURCE", async () => {
+    const TestCb = WINFUNCTYPE(c_int32, c_int32);
+    interface MockWin32StructFields {
+      filter?: string | Buffer | bigint | null;
+      fileBuf?: Buffer | bigint | null;
+      cb?: { readonly pointer: bigint } | ((x: number) => number) | bigint | null;
+    }
+    class MockWin32Struct extends Win32Structure<MockWin32StructFields> {
+      static _ptrFields_: Readonly<Record<string, "utf16" | "ansi" | "ptr">> = { filter: "utf16", fileBuf: "ptr", cb: "ptr" };
+      static _fields_: ReadonlyArray<readonly [string, any]> = [
+        ["filter", c_void_p],
+        ["fileBuf", c_void_p],
+        ["cb", c_void_p],
+      ];
+      declare filter: bigint | null;
+      declare fileBuf: bigint | null;
+      declare cb: bigint | null;
+    }
+
+    // Assign ephemeral strings/buffers in an inner block so only MockWin32Struct retains them
+    let expectedCbPtr = 0n;
+    const st = (() => {
+      const cb = TestCb((x: number) => x + 1);
+      expectedCbPtr = cb.pointer;
+      const s = new MockWin32Struct({
+        filter: "PKCS#12\0*.p12\0",
+        fileBuf: Buffer.from([0x11, 0x22, 0x33, 0x44]),
+        cb,
+      });
+      return s;
+    })();
+
+    const filterPtr = (st as unknown as { filter: bigint | null }).filter;
+    const bufPtr = (st as unknown as { fileBuf: bigint | null }).fileBuf;
+    const cbPtr = (st as unknown as { cb: bigint | null }).cb;
+    assert.ok(filterPtr && filterPtr !== 0n);
+    assert.ok(bufPtr && bufPtr !== 0n);
+    assert.equal(cbPtr, expectedCbPtr);
+
+    // Verify embedded NUL + trailing NUL UTF-16LE code units were preserved accurately
+    const filterChars = [...array(c_uint16, 15).from_address(filterPtr)];
+    const expectedChars = [..."PKCS#12\0*.p12\0\0"].map((c) => c.charCodeAt(0));
+    assert.deepEqual(filterChars, expectedChars);
+
+    // Property setter path also pins and updates cleanly
+    (st as unknown as { filter: unknown }).filter = "Updated";
+    const updatedPtr = (st as unknown as { filter: bigint | null }).filter;
+    assert.ok(updatedPtr && updatedPtr !== 0n && updatedPtr !== filterPtr);
+    const updatedChars = [...array(c_uint16, 8).from_address(updatedPtr)];
+    assert.deepEqual(
+      updatedChars,
+      [..."Updated\0"].map((c) => c.charCodeAt(0)),
+    );
+
+    // Mirror-mode critical regression test: Win32Structure.from_address(...) & from_buffer_copy(...) must also use patched pointer/string writers!
+    const rawBacking = new (array(c_uint8, sizeof(MockWin32Struct)))();
+    const backingAddr = addressof(rawBacking);
+    const mirrored = MockWin32Struct.from_address(backingAddr);
+    (mirrored as unknown as { filter: unknown }).filter = "Mirror\0OK\0";
+    const mirroredFilterPtr = (mirrored as unknown as { filter: bigint | null }).filter;
+    assert.ok(mirroredFilterPtr && mirroredFilterPtr !== 0n);
+    assert.deepEqual(
+      [...array(c_uint16, 11).from_address(mirroredFilterPtr)],
+      [..."Mirror\0OK\0\0"].map((c) => c.charCodeAt(0)),
+    );
+    const copiedStruct = MockWin32Struct.from_buffer_copy(mirrored._buffer);
+    assert.equal((copiedStruct as unknown as { filter: bigint | null }).filter, mirroredFilterPtr);
+
+    // Subclassing Win32Structure (with or without extra `_fields_`) must inherit `_ptrFields_` and base field order
+    class SubNoFields extends MockWin32Struct {}
+    const sub1 = new SubNoFields({ filter: "Sub\0One\0" });
+    const sub1Ptr = (sub1 as unknown as { filter: bigint | null }).filter;
+    assert.ok(sub1Ptr && sub1Ptr !== 0n);
+    assert.deepEqual(
+      [...array(c_uint16, 9).from_address(sub1Ptr)],
+      [..."Sub\0One\0\0"].map((c) => c.charCodeAt(0)),
+    );
+
+    class SubWithExtra extends MockWin32Struct {
+      static _fields_ = [["extra", c_uint32]] as const;
+      declare extra: number;
+    }
+    const sub2 = new SubWithExtra({ filter: "SubExtra", extra: 777 } as any);
+    assert.equal(sub2.extra, 777);
+    const sub2Ptr = (sub2 as unknown as { filter: bigint | null }).filter;
+    assert.ok(sub2Ptr && sub2Ptr !== 0n);
+    (sub2 as unknown as { filter: unknown }).filter = "SubPropSet";
+    const sub2Updated = (sub2 as unknown as { filter: bigint | null }).filter;
+    assert.ok(sub2Updated && sub2Updated !== 0n && sub2Updated !== sub2Ptr);
+    const subPos = new (SubWithExtra as any)("PositionalSub", Buffer.from([9, 8]), null, 456);
+    assert.equal(subPos.extra, 456);
+    assert.ok(subPos.filter && subPos.filter !== 0n);
+
+    // MAKEINTRESOURCE, slab-safe UTF-16LE Buffer termination, & `[In, Out]` ANSI `PSTR` helpers
+    const k32Str = loadWin32Dll("kernel32.dll", "winapi", false);
+    const lstrlenW = k32Str.func("lstrlenW", c_int32, [c_wchar_p]);
+    const lstrlenA = k32Str.func("lstrlenA", c_int32, [c_char_p]);
+    const lstrlenAVoid = k32Str.func("lstrlenA", c_int32, [c_void_p]);
+
+    // Dirty Node Buffer pool slab sandwich around an unterminated UTF-16LE `Buffer.from("Hello", "utf16le")`
+    const dirtyBefore = Buffer.allocUnsafe(256).fill(0x41);
+    const helloUtf16 = Buffer.from("Hello", "utf16le");
+    const dirtyAfter = Buffer.allocUnsafe(256).fill(0x42);
+    assert.equal(lstrlenW(unwrapWin32WideString(helloUtf16) as any), 5, "unterminated UTF-16LE Buffer must not over-read adjacent pool slab bytes");
+    void [dirtyBefore, dirtyAfter];
+
+    const outAnsiStr = unwrapWin32OutAnsiString("cmd.exe /c echo hi");
+    assert.ok(Buffer.isBuffer(outAnsiStr));
+    assert.equal(lstrlenA(outAnsiStr), 18);
+    assert.equal(lstrlenAVoid(outAnsiStr), 18);
+    const inplaceBuf = Buffer.alloc(32);
+    assert.equal(unwrapWin32OutAnsiString(inplaceBuf), inplaceBuf, "writable Buffer must pass in-place without copying");
+
+    assert.equal(unwrapWin32WideString(0), null);
+    assert.equal(unwrapWin32WideString("Hello"), "Hello");
+    assert.ok(unwrapWin32WideString(32512) !== null);
+    assert.ok(unwrapWin32WideString(Buffer.alloc(16)) instanceof Uint8Array);
+    const uBuf = create_unicode_buffer("WideCharBuf");
+    const uUnwrapped = unwrapWin32WideString(uBuf as any);
+    assert.ok(uUnwrapped !== null);
+    const aBuf = create_string_buffer("AnsiCharBuf");
+    const aUnwrapped = unwrapWin32AnsiString(aBuf as any);
+    assert.ok(aUnwrapped !== null);
+    assert.equal(unwrapWin32AnsiString(0n), null);
+    assert.ok(unwrapWin32AnsiString(42) !== null);
+
+    // Partial-read Disposable cleanup in readVectorView & lazy early-break cleanup in iterateVectorView
+    class MockVectorView extends COMObject {
+      static _com_interfaces_ = [IVectorViewRaw];
+      readIndices: number[] = [];
+      get_Size(out: bigint | null): number {
+        if (out) writeValue(out, c_uint32, 3);
+        return S_OK;
+      }
+      GetAt(index: number, out: bigint | null): number {
+        this.readIndices.push(index);
+        if (out) writeValue(out, c_int32, index * 10);
+        return S_OK;
+      }
+    }
+
+    let disposedFirst = false;
+    const mockView1 = new MockVectorView();
+    assert.throws(() => {
+      readVectorView(mockView1.QueryInterface(IVectorViewRaw).detach(), (_view, idx) => {
+        if (idx === 1) throw new Error("boom-at-1");
+        return {
+          idx,
+          [Symbol.dispose]() {
+            disposedFirst = true;
+          },
+        };
+      });
+    }, /boom-at-1/);
+    assert.equal(disposedFirst, true, "readVectorView must dispose already-read items on partial failure");
+
+    const mockView2 = new MockVectorView();
+    const seenLazy: number[] = [];
+    for (const v of iterateVectorView(mockView2.QueryInterface(IVectorViewRaw).detach(), (view, idx) => {
+      const box = new c_int32(0);
+      sync(view).GetAt(idx, byref(box));
+      return box.value;
+    })) {
+      seenLazy.push(v);
+      break;
+    }
+    assert.deepEqual(seenLazy, [0]);
+    assert.deepEqual(mockView2.readIndices, [0], "iterateVectorView must stop reading elements immediately on early break");
+
+    // createStaExecutor() initializes COM in STA mode (`APTTYPE_STA` = 0 or `APTTYPE_MAINSTA` = 3)
+    const ole32 = loadWin32Dll("ole32.dll", "winapi", false);
+    const CoGetApartmentType = ole32.func("CoGetApartmentType", c_int32, [c_void_p, c_void_p]);
+    const kernel32 = loadWin32Dll("kernel32.dll", "winapi", false);
+    const GetCurrentThreadId = kernel32.func("GetCurrentThreadId", c_uint32, []);
+
+    await using sta = createStaExecutor({ name: "unit-sta-test" });
+    assert.equal(sta.closed, false);
+    const aptType = new c_int32(-1);
+    const aptQualifier = new c_int32(-1);
+    const hr = await sta.run((exec) => CoGetApartmentType.callOn(exec, byref(aptType), byref(aptQualifier)) as Promise<number>);
+    assert.equal(hr, 0);
+    assert.ok(aptType.value === 0 || aptType.value === 3, `expected STA apartment (0 or 3), got ${aptType.value}`);
+
+    // Direct ExecutorTarget compatibility (`fn.callOn(sta, ...)`) + sticky OS thread affinity
+    const tid1 = await (GetCurrentThreadId as any).callOn(sta);
+    const tid2 = await (GetCurrentThreadId as any).callOn(sta);
+    assert.equal(tid1, tid2);
+    assert.notEqual(tid1, GetCurrentThreadId());
+
+    await sta.close();
+    assert.equal(sta.closed, true);
+
+    // CLI `node-windows search` smoke check
+    const cliPath = resolve(import.meta.dirname, "../../dist/cli/index.js");
+    const cliRes = spawnSync(process.execPath, [cliPath, "search", "OcrEngine", "--filter", "Media"], { encoding: "utf8" });
+    assert.equal(cliRes.status, 0, cliRes.stderr);
+    assert.match(cliRes.stdout, /Windows\.Media\.Ocr\s+class\s+OcrEngine/);
+
+    // Standalone top-level `await` process test for `awaitWinRTAction` with default `timeoutMs = 0`:
+    // verifies Node.js event loop stays ref'd until background `.unref()`'d COM completion fires!
+    const distUrl = new URL("../../dist/index.js", import.meta.url).href;
+    const topLevelScript = [
+      `import { AsyncStatus, awaitWinRTAction, comtypes, ctypes, IAsyncAction, IAsyncActionCompletedHandler, IAsyncInfo, roInitialize } from ${JSON.stringify(distUrl)};`,
+      `const { c_int32, writeValue } = ctypes;`,
+      `const { COMObject, COMPointer, S_OK, sync } = comtypes;`,
+      `roInitialize();`,
+      `class BgAction extends COMObject {`,
+      `  static _com_interfaces_ = [IAsyncAction, IAsyncInfo];`,
+      `  static _threading_ = "free";`,
+      `  status = AsyncStatus.Started;`,
+      `  get_Status(out) { if (out) writeValue(out, c_int32, this.status); return S_OK; }`,
+      `  put_Completed(hAddr) {`,
+      `    const h = COMPointer.fromAddress(BigInt(hAddr), IAsyncActionCompletedHandler, { addRef: true });`,
+      `    setTimeout(() => {`,
+      `      this.status = AsyncStatus.Completed;`,
+      `      sync(h).onCompleted(0n, AsyncStatus.Completed);`,
+      `      h.Release();`,
+      `    }, 35).unref();`,
+      `    return S_OK;`,
+      `  }`,
+      `  GetResults() { return S_OK; }`,
+      `  Cancel() { return S_OK; }`,
+      `  Close() { return S_OK; }`,
+      `}`,
+      `const act = new BgAction();`,
+      `await awaitWinRTAction(act.QueryInterface(IAsyncAction).detach());`,
+      `console.log("TOP_LEVEL_AWAIT_OK");`,
+    ].join("\n");
+    const tlaRes = spawnSync(process.execPath, ["--input-type=module", "-e", topLevelScript], { encoding: "utf8" });
+    assert.equal(tlaRes.status, 0, `top-level await exited early (${tlaRes.status}): ${tlaRes.stderr}`);
+    assert.doesNotMatch(tlaRes.stderr, /Detected unsettled top-level await/);
+    assert.match(tlaRes.stdout, /TOP_LEVEL_AWAIT_OK/);
+
+    // `IReference<UInt64 | Int64>` `{ boxBigInt: true }` full 64-bit precision (including `0n` and `> MAX_SAFE_INTEGER`)
+    const u64RefPiid = referencePiid("u8");
+    for (const bigVal of [0n, 512n, 1048576n, 0x0123_4567_89ab_cdefn]) {
+      const mU64 = marshalReferenceArg(bigVal, u64RefPiid, (v: bigint) => boxUInt64(v), { boxBigInt: true });
+      assert.ok(mU64.ptr !== 0n && mU64.owned !== null);
+      const roundTrip = readReference(mU64.owned.detach(), (ref) => {
+        const out = new c_uint64(0n);
+        sync(ref).get_Value(byref(out));
+        return BigInt(out.value);
+      });
+      assert.equal(roundTrip, bigVal);
+    }
+
+    // `createWinRTDelegate` exact FFI ABI slots (`Boolean` 1-byte `c_uint8`, signed `c_int32`, `XMM` `c_double`, `GUID`, and `Structure`)
+    class MockPoint extends Structure {
+      static _fields_ = [
+        ["X", c_float],
+        ["Y", c_float],
+      ];
+      declare X: number;
+      declare Y: number;
+    }
+    const typedDelIid = "{11223344-5566-7788-99AA-BBCCDDEEFF00}";
+    let seenDelArgs: [boolean, number, number, string, number, number] | null = null;
+    using delPtr = createWinRTDelegate(typedDelIid, [c_uint8, c_int32, c_double, GUID, MockPoint], (b: number, i: number, d: number, g: GUID, pt: MockPoint) => {
+      seenDelArgs = [Boolean(b), i, d, g.toString().toUpperCase(), pt.X, pt.Y];
+    });
+    const CallerIface = COMInterface({
+      name: "CallerIface",
+      iid: typedDelIid,
+      extends: IUnknown,
+      methods: [STDMETHOD(HRESULT, "Invoke", [c_uint8, c_int32, c_double, GUID, MockPoint])],
+    });
+    using typedCaller = delPtr.QueryInterface(CallerIface);
+    const inGuid = new GUID("{AABBCCDD-EEFF-0011-2233-445566778899}");
+    const inPt = new MockPoint({ X: 12.5, Y: -7.25 });
+    sync(typedCaller).Invoke(0, -42, 3.125, inGuid, inPt);
+    assert.deepEqual(seenDelArgs, [false, -42, 3.125, "{AABBCCDD-EEFF-0011-2233-445566778899}", 12.5, -7.25]);
+
+    // `WinRTStruct` (`HSTRING` + `c_bool` fields) in both normal & mirror `from_address` modes
+    interface MockSortEntryFields {
+      PropertyName?: string;
+      AscendingOrder?: boolean;
+    }
+    class MockSortEntry extends WinRTStruct<MockSortEntryFields> {
+      static _hstringFields_ = ["PropertyName"];
+      static _fields_ = [
+        ["PropertyName", c_void_p],
+        ["AscendingOrder", c_bool],
+      ];
+      declare PropertyName: string;
+      declare AscendingOrder: boolean;
+    }
+    const sortEntry = new MockSortEntry({ PropertyName: "System.ItemNameDisplay", AscendingOrder: true });
+    assert.equal(sortEntry.PropertyName, "System.ItemNameDisplay");
+    assert.equal(sortEntry.AscendingOrder, true);
+    // `from_buffer_copy` & `ctypes.array(MockSortEntry, N)` must share `keptObjects` HSTRING ownership (no UAF when source overwrites or is GC'd)
+    const longPropA = `System.Custom.${"A".repeat(80)}`;
+    sortEntry.PropertyName = longPropA;
+    const copiedSort = MockSortEntry.from_buffer_copy(sortEntry._buffer);
+    sortEntry.PropertyName = "System.DateModified";
+    sortEntry.AscendingOrder = false;
+    // Churn native HSTRING heap to detect any premature WindowsDeleteString on `copiedSort`'s shared HSTRING
+    for (let i = 0; i < 64; i++) {
+      using tmp = boxString(`CHURN_${String(i).padStart(4, "0")}_${"Z".repeat(70)}`);
+      void tmp;
+    }
+    assert.equal(copiedSort.PropertyName, longPropA, "from_buffer_copy must retain shared HSTRING after source overwrites field");
+    assert.equal(sortEntry.PropertyName, "System.DateModified");
+    assert.equal(sortEntry.AscendingOrder, false);
+
+    const sortArr = new (array(MockSortEntry, 1))();
+    const longPropB = `System.ArrayElem.${"B".repeat(80)}`;
+    (() => {
+      sortArr[0] = new MockSortEntry({ PropertyName: longPropB, AscendingOrder: true });
+    })();
+    assert.equal(sortArr[0].PropertyName, longPropB);
+    assert.equal(sortArr[0].AscendingOrder, true);
+
+    const rawSortBacking = new (array(c_uint8, sizeof(MockSortEntry)))();
+    const mirrorSort = MockSortEntry.from_address(addressof(rawSortBacking));
+    mirrorSort.PropertyName = "System.Size";
+    mirrorSort.AscendingOrder = true;
+    assert.equal(mirrorSort.PropertyName, "System.Size");
+    assert.equal(mirrorSort.AscendingOrder, true);
+    const mirrorSort2 = MockSortEntry.from_address(addressof(rawSortBacking));
+    assert.equal(mirrorSort2.PropertyName, "System.Size");
+    assert.equal(mirrorSort2.AscendingOrder, true);
+
+    // `WinRTObject` fail-fast constructor guard + `implementWinRT` `E_POINTER` guard
+    assert.throws(() => new WinRTObject(undefined as any), TypeError);
+    const guardImpl = implementWinRT([IClosable], { Close: () => S_OK }, { className: "GuardTest" });
+    using guardInsp = guardImpl.QueryInterface(IInspectable);
+    assert.throws(() => sync(guardInsp).GetIids(0n, 0n), (err: unknown) => err instanceof COMError && err.hresult === -2147467261);
+    assert.throws(() => sync(guardInsp).GetRuntimeClassName(0n), (err: unknown) => err instanceof COMError && err.hresult === -2147467261);
+    assert.throws(() => sync(guardInsp).GetTrustLevel(0n), (err: unknown) => err instanceof COMError && err.hresult === -2147467261);
+
+    // `composeWinRTClass` external COM reference safety: disposing `composed` while an external COM holder
+    // still retains an `IInspectable` / override reference must NOT free libffi closures until final `Release()`!
+    const IMockOverride = COMInterface({
+      name: "IMockOverride",
+      iid: "{CAFEBABE-1234-5678-9ABC-DEF012345678}",
+      extends: IInspectable,
+      methods: [STDMETHOD(HRESULT, "OnPing", [c_int32])],
+    });
+    let pingValue = 0;
+    const FakeComposable = {
+      createComposed(outerAddr: bigint) {
+        const inner = implementWinRT([IClosable], { Close: () => S_OK }, { className: "InnerMock" });
+        const innerPtr = inner.QueryInterface(IInspectable).detach();
+        const outerPtr = COMPointer.fromAddress(outerAddr, IInspectable, { addRef: true });
+        return { instance: new WinRTObject(outerPtr), inner: innerPtr };
+      },
+    };
+    const composed = composeWinRTClass(FakeComposable, {
+      className: "ComposedMock",
+      overrides: [
+        {
+          iface: IMockOverride,
+          impl: {
+            OnPing(_self, x: number) {
+              pingValue = x;
+              return S_OK;
+            },
+          },
+        },
+      ],
+    });
+    // Simulate external XAML holder acquiring an override interface reference BEFORE `composed.dispose()`
+    const externalOverrideRef = composed.instance.queryInterface(IMockOverride);
+    composed.dispose();
+    // External holder invokes override vtable slot AFTER `composed.dispose()` — must still work without UAF!
+    sync(externalOverrideRef).OnPing(987);
+    assert.equal(pingValue, 987);
+    externalOverrideRef.Release();
+
+    // Finding #1 & #3: `duplicateHString`, `WinRTStruct.copyToOut` (`IReference<WinRTStruct>` multi-read without HSTRING UAF/double-free),
+    // `WinRTStruct.cloneAs`, and `WinRTStruct.adoptOut` on raw native `from_address` mirror buffers.
+    const origHs = createHString("Duplicated_HSTRING_Payload_" + "Q".repeat(60));
+    const dupHs = duplicateHString(origHs);
+    assert.ok(dupHs !== 0n);
+    deleteHString(origHs);
+    assert.equal(readAndDeleteHString(dupHs), "Duplicated_HSTRING_Payload_" + "Q".repeat(60));
+
+    const refStructPiid = "{66778899-AABB-CCDD-EEFF-001122334455}";
+    const expectedSortProp = "System.ItemNameDisplay_" + "X".repeat(72);
+    const boxedSortSource = new MockSortEntry({ PropertyName: expectedSortProp, AscendingOrder: true });
+    const marshalledSortRef = marshalReferenceArg(boxedSortSource, refStructPiid, (s: MockSortEntry) =>
+      boxCustomReference(refStructPiid, (out$) => WinRTStruct.copyToOut(s, out$)),
+    );
+    assert.ok(marshalledSortRef.owned !== null);
+    for (let pass = 0; pass < 3; pass++) {
+      const readCopy = readReference(COMPointer.fromAddress(marshalledSortRef.ptr, IInspectable, { addRef: true }).detach(), (ref) => {
+        const outEntry = new MockSortEntry();
+        sync(ref).get_Value(addressof(outEntry));
+        return WinRTStruct.adoptOut(outEntry);
+      })!;
+      assert.equal(readCopy.PropertyName, expectedSortProp);
+      assert.equal(readCopy.AscendingOrder, true);
+    }
+    marshalledSortRef.owned.Release();
+    for (let i = 0; i < 64; i++) {
+      const h = createHString(`OVERWRITE_HEAP_${String(i).padStart(4, "0")}_${"W".repeat(72)}`);
+      deleteHString(h);
+    }
+    assert.equal(boxedSortSource.PropertyName, expectedSortProp, "IReference<WinRTStruct>::get_Value must duplicate HSTRINGs so source never corrupts");
+
+    // Native `[out]` write directly to raw memory + `WinRTStruct.adoptOut(MockSortEntry.from_address(...))` (mirror-mode regression test)
+    const rawAdoptBuf = new (array(c_uint8, sizeof(MockSortEntry)))();
+    const rawAdoptAddr = addressof(rawAdoptBuf);
+    const nativeWrittenHs = createHString("Adopted_From_Mirror_Native_Out_" + "M".repeat(40));
+    writeValue(rawAdoptAddr, c_void_p, nativeWrittenHs);
+    writeValue(rawAdoptAddr + BigInt(sizeof(c_void_p)), c_uint8, 1);
+    const adoptedFromMirror = WinRTStruct.adoptOut(MockSortEntry.from_address(rawAdoptAddr));
+    assert.equal(adoptedFromMirror.PropertyName, "Adopted_From_Mirror_Native_Out_" + "M".repeat(40));
+    assert.equal(adoptedFromMirror.AscendingOrder, true);
+    const clonedFromMirror = WinRTStruct.cloneAs(MockSortEntry, adoptedFromMirror);
+    assert.equal(clonedFromMirror.PropertyName, "Adopted_From_Mirror_Native_Out_" + "M".repeat(40));
+    assert.equal(clonedFromMirror.AscendingOrder, true);
+
+    // Secondary regression guard for `#1`: incompatible or smaller `Structure` passed to `cloneAs` / `copyToOut` / `copyPlainAs` / `viewPlainAs`
+    // must throw `RangeError` / `TypeError` instead of crashing in `WindowsDuplicateString` or over-reading native heap memory.
+    class MockRect16 extends Structure {
+      static _fields_ = [
+        ["X", c_float],
+        ["Y", c_float],
+        ["Width", c_float],
+        ["Height", c_float],
+      ];
+      declare X: number;
+      declare Y: number;
+      declare Width: number;
+      declare Height: number;
+    }
+    const smallPt = new MockPoint({ X: 1.5, Y: 2.5 });
+    const sameSizePlain = new MockRect16({ X: 1.5, Y: 2.5, Width: 3.5, Height: 4.5 });
+    assert.throws(() => WinRTStruct.cloneAs(MockSortEntry, smallPt), RangeError);
+    assert.throws(() => WinRTStruct.cloneAs(MockSortEntry, sameSizePlain), TypeError);
+    assert.throws(() => WinRTStruct.copyPlainAs(MockRect16, smallPt), RangeError);
+    assert.throws(() => WinRTStruct.viewPlainAs(MockRect16, smallPt), RangeError);
+    assert.throws(() => WinRTStruct.copyPlainAs(MockRect16, adoptedFromMirror), TypeError);
+    assert.throws(() => WinRTStruct.viewPlainAs(MockRect16, adoptedFromMirror), TypeError);
+    const copiedPlain = WinRTStruct.copyPlainAs(MockPoint, smallPt);
+    assert.equal(copiedPlain.X, 1.5);
+    assert.equal(copiedPlain.Y, 2.5);
+    const viewedPlain = WinRTStruct.viewPlainAs(MockPoint, smallPt);
+    assert.equal(viewedPlain.X, 1.5);
+    assert.equal(viewedPlain.Y, 2.5);
+
+    // Finding #2: COM aggregation partial override interface must forward unoverridden slots (including by-value + `[out]` structs) to `innerUnknown`
+    const IMockLayoutOverrides = COMInterface({
+      name: "IMockLayoutOverrides",
+      iid: "{BEEFCAFE-2222-3333-4444-555566667777}",
+      extends: IInspectable,
+      methods: [
+        STDMETHOD(HRESULT, "MeasureOverride", [MockPoint, c_void_p]),
+        STDMETHOD(HRESULT, "OnApplyTemplate", []),
+      ],
+    });
+    let innerTemplateCalled = false;
+    let outerTemplateCalled = false;
+    const PartialComposable = {
+      createComposed(outerAddr: bigint) {
+        const inner = implementWinRT(
+          [IMockLayoutOverrides, IClosable],
+          {
+            MeasureOverride(avail: MockPoint, outPtr: bigint) {
+              const measured = new MockPoint({ X: avail.X * 2, Y: avail.Y * 3 });
+              memmove(outPtr, addressof(measured), sizeof(MockPoint));
+              return S_OK;
+            },
+            OnApplyTemplate() {
+              innerTemplateCalled = true;
+              return S_OK;
+            },
+            Close: () => S_OK,
+          },
+          { className: "InnerLayoutMock" },
+        );
+        const innerPtr = inner.QueryInterface(IInspectable).detach();
+        const outerPtr = COMPointer.fromAddress(outerAddr, IInspectable, { addRef: true });
+        return { instance: new WinRTObject(outerPtr), inner: innerPtr };
+      },
+    };
+    using partialComposed = composeWinRTClass(PartialComposable, {
+      className: "OuterLayoutMock",
+      overrides: [
+        {
+          iface: IMockLayoutOverrides,
+          impl: {
+            OnApplyTemplate() {
+              outerTemplateCalled = true;
+              return S_OK;
+            },
+          },
+        },
+      ],
+    });
+    using layoutOv = partialComposed.instance.queryInterface(IMockLayoutOverrides);
+    sync(layoutOv).OnApplyTemplate();
+    assert.equal(outerTemplateCalled, true);
+    assert.equal(innerTemplateCalled, false);
+    const measuredOut = new MockPoint();
+    sync(layoutOv).MeasureOverride(new MockPoint({ X: 15, Y: 25 }), addressof(measuredOut));
+    assert.equal(measuredOut.X, 30, "unoverridden MeasureOverride slot must forward to innerUnknown");
+    assert.equal(measuredOut.Y, 75, "unoverridden MeasureOverride slot must populate [out, retval] struct");
+
+    // Finding #4: Disposing `composed.instance.dispose()` directly while an external COM ref remains must keep JS wrapper pinned across V8 `--expose-gc`
+    const pinGcScript = [
+      `import assert from "node:assert/strict";`,
+      `import { composeWinRTClass, comtypes, ctypes, IClosable, IInspectable, implementWinRT, roInitialize, WinRTObject } from ${JSON.stringify(distUrl)};`,
+      `const { c_int32 } = ctypes;`,
+      `const { COMInterface, COMPointer, HRESULT, S_OK, STDMETHOD, sync } = comtypes;`,
+      `roInitialize();`,
+      `const IOv = COMInterface({ name: "IOv", iid: "{12344321-ABCD-DCBA-1111-222233334444}", extends: IInspectable, methods: [STDMETHOD(HRESULT, "Ping", [c_int32])] });`,
+      `let seen = 0;`,
+      `const Fake = { createComposed(outer) { const inner = implementWinRT([IClosable], { Close: () => S_OK }); return { instance: new WinRTObject(COMPointer.fromAddress(outer, IInspectable, { addRef: true })), inner: inner.QueryInterface(IInspectable).detach() }; } };`,
+      `const extRef = (() => {`,
+      `  const c = composeWinRTClass(Fake, { className: "PinTest", overrides: [{ iface: IOv, impl: { Ping(_self, v) { seen = v; return S_OK; } } }] });`,
+      `  const ext = c.instance.queryInterface(IOv);`,
+      `  c.instance.dispose();`,
+      `  return ext;`,
+      `})();`,
+      `global.gc(); global.gc();`,
+      `sync(extRef).Ping(4321);`,
+      `extRef.Release();`,
+      `assert.equal(seen, 4321);`,
+      `console.log("PIN_GC_OK");`,
+    ].join("\n");
+    const pinGcRes = spawnSync(process.execPath, ["--expose-gc", "--input-type=module", "-e", pinGcScript], { encoding: "utf8" });
+    assert.equal(pinGcRes.status, 0, pinGcRes.stderr);
+    assert.match(pinGcRes.stdout, /PIN_GC_OK/);
+
+    // Finding #7: `iterateVectorView` calling `.return()` before first `.next()` releases adopted COM pointer immediately
+    let earlyReleased = false;
+    class EarlyCloseVector extends COMObject {
+      static _com_interfaces_ = [IVectorViewRaw];
+      get_Size(out: bigint | null): number {
+        if (out) writeValue(out, c_uint32, 2);
+        return S_OK;
+      }
+      GetAt(_i: number, out: bigint | null): number {
+        if (out) writeValue(out, c_int32, 1);
+        return S_OK;
+      }
+      override _final_release_(): void {
+        earlyReleased = true;
+      }
+    }
+    const earlyVec = new EarlyCloseVector();
+    const earlyIt = iterateVectorView(earlyVec.QueryInterface(IVectorViewRaw).detach(), () => 0);
+    assert.deepEqual(earlyIt.return?.(), { done: true, value: undefined });
+    assert.equal(earlyReleased, true, "iterateVectorView.return() before first .next() must release adopted COM pointer immediately");
+    assert.deepEqual(earlyIt.next(), { done: true, value: undefined });
   });
 });

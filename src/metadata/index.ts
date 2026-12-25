@@ -1,8 +1,34 @@
 export { BlobReader, decodeFieldSig, decodeMethodSig, Ecma335File, ElementType, readSigType, TableId } from "../ecma335/index.ts";
-export type { ClassLayoutRow, CodedIndex, CustomAttributeRow, DecodedMethodSig, FieldLayoutRow, ImplMapRow, ModuleRefRow, NestedClassRow, SigType, TypeDefRow } from "../ecma335/index.ts";
+export type {
+  ClassLayoutRow,
+  CodedIndex,
+  ConstantRow,
+  CustomAttributeRow,
+  DecodedMethodSig,
+  EventMapRow,
+  EventRow,
+  FieldLayoutRow,
+  FieldRow,
+  GenericParamRow,
+  ImplMapRow,
+  InterfaceImplRow,
+  MemberRefRow,
+  MethodDefRow,
+  MethodSemanticsRow,
+  ModuleRefRow,
+  NestedClassRow,
+  ParamRow,
+  PropertyMapRow,
+  PropertyRow,
+  SigType,
+  TableIdValue,
+  TypeDefRow,
+  TypeRefRow,
+  TypeSpecRow,
+} from "../ecma335/index.ts";
 
 export { defaultWinMdPaths, WinMdStore } from "../winrt/metadata.ts";
-export type { WinRTClassDef, WinRTDelegateDef, WinRTEnumDef, WinRTInterfaceDef, WinRTMethod, WinRTParam, WinRTStructDef, WinRTStructField, WinRTTypeDef, WinRTTypeRef } from "../winrt/metadata.ts";
+export type { WinRTClassDef, WinRTDelegateDef, WinRTEnumDef, WinRTInterfaceDef, WinRTMethod, WinRTParam, WinRTSearchMatch, WinRTStructDef, WinRTStructField, WinRTTypeDef, WinRTTypeRef } from "../winrt/metadata.ts";
 
 export { defaultWin32WinMdPath, fetchWin32Metadata } from "../win32/fetch.ts";
 export type { FetchWin32MetadataOptions } from "../win32/fetch.ts";
@@ -20,6 +46,7 @@ export type {
   Win32FunctionDef,
   Win32NamespaceContent,
   Win32Param,
+  Win32SearchMatch,
   Win32StructDef,
   Win32StructField,
   Win32TypeDef,

@@ -26,6 +26,8 @@ export interface ImplementWinRTOptions {
 }
 
 const PTR_SIZE = sizeof(c_void_p);
+const E_POINTER_HR = -2147467261; // 0x80004003
+const E_OUTOFMEMORY_HR = -2147024882; // 0x8007000E
 
 function writeU32(addr: bigint, value: number): void {
   const buf = Buffer.allocUnsafe(4);
@@ -85,32 +87,37 @@ function getOrCreateWinRTImplClass(
       }
 
       GetIids(iidCountPtr: bigint | null, iidsPtrPtr: bigint | null): number {
+        if (!iidCountPtr || !iidsPtrPtr) return E_POINTER_HR;
         const count = this.#publicInterfaces.length;
-        if (iidCountPtr) writeU32(iidCountPtr, count);
-        if (iidsPtrPtr) {
-          if (count === 0) {
-            writePtr(iidsPtrPtr, 0n);
-          } else {
-            const mem = CoTaskMemAlloc(count * 16);
-            for (let i = 0; i < count; i++) {
-              memmove(mem + BigInt(i * 16), this.#publicInterfaces[i].iid._buffer, 16);
-            }
-            writePtr(iidsPtrPtr, mem);
-          }
+        if (count === 0) {
+          writeU32(iidCountPtr, 0);
+          writePtr(iidsPtrPtr, 0n);
+          return S_OK;
         }
+        const mem = CoTaskMemAlloc(count * 16);
+        if (!mem) {
+          writeU32(iidCountPtr, 0);
+          writePtr(iidsPtrPtr, 0n);
+          return E_OUTOFMEMORY_HR;
+        }
+        for (let i = 0; i < count; i++) {
+          memmove(mem + BigInt(i * 16), this.#publicInterfaces[i].iid._buffer, 16);
+        }
+        writeU32(iidCountPtr, count);
+        writePtr(iidsPtrPtr, mem);
         return S_OK;
       }
 
       GetRuntimeClassName(classNamePtr: bigint | null): number {
-        if (classNamePtr) {
-          const hs = this.#className ? createHString(this.#className) : 0n;
-          writePtr(classNamePtr, hs);
-        }
+        if (!classNamePtr) return E_POINTER_HR;
+        const hs = this.#className ? createHString(this.#className) : 0n;
+        writePtr(classNamePtr, hs);
         return S_OK;
       }
 
       GetTrustLevel(trustLevelPtr: bigint | null): number {
-        if (trustLevelPtr) writeI32(trustLevelPtr, this.#trustLevel);
+        if (!trustLevelPtr) return E_POINTER_HR;
+        writeI32(trustLevelPtr, this.#trustLevel);
         return S_OK;
       }
 

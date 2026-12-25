@@ -1,8 +1,10 @@
-import { byref, c_double, c_float, c_int16, c_int32, c_int64, c_uint16, c_uint32, c_uint64, c_uint8, c_void_p, Structure } from "node-ctypes";
-import { COMInterface, COMPointer, GUID, HRESULT, STDMETHOD, sync, toGUID } from "@node-ctypes/comtypes";
-import type { GUIDLike, InterfacePointer } from "@node-ctypes/comtypes";
+import { byref, c_double, c_float, c_int16, c_int32, c_int64, c_uint16, c_uint32, c_uint64, c_uint8, c_void_p, Structure, writeValue } from "node-ctypes";
+import { COMInterface, COMPointer, GUID, HRESULT, S_OK, STDMETHOD, sync, toGUID } from "@node-ctypes/comtypes";
+import type { GUIDLike, InterfaceDef, InterfacePointer } from "@node-ctypes/comtypes";
+import { implementWinRT } from "./implement.ts";
 import { getActivationFactory, IInspectable, readAndDeleteHString, withHString } from "./native.ts";
-import { WinRTObject } from "./object.ts";
+import { queryWinRTArgPointer, WinRTObject } from "./object.ts";
+import type { MarshalledWinRTPointer } from "./object.ts";
 
 /** WinRT `Windows.Foundation.PropertyType` enum values. */
 export const PropertyType = Object.freeze({
@@ -92,7 +94,7 @@ class WinRTRect extends Structure {
   declare Height: number;
 }
 
-/** WinRT `Windows.Foundation.IPropertyValue` (`{4BD682DD-7554-40E9-9A9B-82654EDE7E62}`). */
+/** WinRT `Windows.Foundation.IPropertyValue` (`{4BD682DD-7554-40E9-9A9B-82654EDE7E62}`, full 45-slot ABI vtable). */
 export const IPropertyValue = COMInterface({
   name: "IPropertyValue",
   iid: "{4BD682DD-7554-40E9-9A9B-82654EDE7E62}",
@@ -118,6 +120,25 @@ export const IPropertyValue = COMInterface({
     STDMETHOD(HRESULT, "GetPoint", [c_void_p]),
     STDMETHOD(HRESULT, "GetSize", [c_void_p]),
     STDMETHOD(HRESULT, "GetRect", [c_void_p]),
+    STDMETHOD(HRESULT, "GetUInt8Array", [c_void_p, c_void_p]),
+    STDMETHOD(HRESULT, "GetInt16Array", [c_void_p, c_void_p]),
+    STDMETHOD(HRESULT, "GetUInt16Array", [c_void_p, c_void_p]),
+    STDMETHOD(HRESULT, "GetInt32Array", [c_void_p, c_void_p]),
+    STDMETHOD(HRESULT, "GetUInt32Array", [c_void_p, c_void_p]),
+    STDMETHOD(HRESULT, "GetInt64Array", [c_void_p, c_void_p]),
+    STDMETHOD(HRESULT, "GetUInt64Array", [c_void_p, c_void_p]),
+    STDMETHOD(HRESULT, "GetSingleArray", [c_void_p, c_void_p]),
+    STDMETHOD(HRESULT, "GetDoubleArray", [c_void_p, c_void_p]),
+    STDMETHOD(HRESULT, "GetChar16Array", [c_void_p, c_void_p]),
+    STDMETHOD(HRESULT, "GetBooleanArray", [c_void_p, c_void_p]),
+    STDMETHOD(HRESULT, "GetStringArray", [c_void_p, c_void_p]),
+    STDMETHOD(HRESULT, "GetInspectableArray", [c_void_p, c_void_p]),
+    STDMETHOD(HRESULT, "GetGuidArray", [c_void_p, c_void_p]),
+    STDMETHOD(HRESULT, "GetDateTimeArray", [c_void_p, c_void_p]),
+    STDMETHOD(HRESULT, "GetTimeSpanArray", [c_void_p, c_void_p]),
+    STDMETHOD(HRESULT, "GetPointArray", [c_void_p, c_void_p]),
+    STDMETHOD(HRESULT, "GetSizeArray", [c_void_p, c_void_p]),
+    STDMETHOD(HRESULT, "GetRectArray", [c_void_p, c_void_p]),
   ],
 });
 
@@ -226,6 +247,12 @@ export function boxSingle(value: number): WinRTObject {
 /** Box a 64-bit float into a WinRT `IPropertyValue` (`PropertyType.Double`). */
 export function boxDouble(value: number): WinRTObject {
   return createBoxed((s, out) => sync(s).CreateDouble(value, out));
+}
+
+/** Box a 16-bit UTF-16 code unit (`Char16`) into a WinRT `IPropertyValue` (`PropertyType.Char16`). */
+export function boxChar16(value: number | string): WinRTObject {
+  const code = typeof value === "string" ? (value.charCodeAt(0) || 0) : value & 0xffff;
+  return createBoxed((s, out) => sync(s).CreateChar16(code, out));
 }
 
 /** Box a `GUID` into a WinRT `IPropertyValue` (`PropertyType.Guid`). */
@@ -430,4 +457,204 @@ export function unboxValue(object: WinRTObject | COMPointer | null | undefined):
     default:
       return object;
   }
+}
+
+/**
+ * Input accepted by projected WinRT `Object` (`IInspectable*`) parameters and setters:
+ * - a projected `WinRTObject` or `COMPointer`
+ * - `null` / `undefined`
+ * - a JS scalar (`string`, `boolean`, `number`, `Date`, `GUID`) which is automatically boxed
+ *   into a temporary `Windows.Foundation.PropertyValue` and released after the call
+ * - a raw native `IInspectable*` memory address (`bigint`, e.g. `0n` for `NULL`; to box a
+ *   64-bit `bigint` integer value into an `Object` slot, wrap it explicitly with `boxInt64(n)` / `boxUInt64(n)`).
+ */
+export type WinRTBoxableInput = WinRTObject | COMPointer | bigint | string | boolean | number | Date | GUID | null | undefined;
+
+/**
+ * Marshal a WinRT `Object` (`IInspectable*`) argument, auto-boxing JS scalars
+ * (`string`, `boolean`, `number`, `Date`, `GUID`) into a temporary `IPropertyValue`
+ * whose `owned` pointer must be released in `finally`. Raw `bigint` addresses
+ * (such as `0n`), `WinRTObject`, and `COMPointer` pass through with zero allocations.
+ */
+export function marshalInspectableArg(value: WinRTBoxableInput): MarshalledWinRTPointer {
+  if (value === null || value === undefined) return { ptr: 0n, owned: null };
+  if (typeof value === "bigint") {
+    if (value === 0n) return { ptr: 0n, owned: null };
+    if (value < 0n || value < 0x10000n) {
+      throw new RangeError(`Invalid native WinRT IInspectable* pointer address (${value}n); use boxInt64() or boxUInt64() to box a 64-bit integer scalar`);
+    }
+    return { ptr: value, owned: null };
+  }
+  if (value instanceof WinRTObject) return { ptr: value.address, owned: null };
+  if (value instanceof COMPointer) return { ptr: value.address, owned: null };
+  const boxed = boxValue(value);
+  if (!boxed) return { ptr: 0n, owned: null };
+  return { ptr: boxed.address, owned: boxed.raw };
+}
+
+const E_POINTER_HR = -2147467261; // 0x80004003
+const TYPE_E_TYPEMISMATCH_HR = -2147316576; // 0x80028CA0
+const referenceIfaceCache = new Map<string, InterfaceDef<any>>();
+
+function getReferenceInterface(piid: string): InterfaceDef<any> {
+  const key = piid.toUpperCase();
+  let iface = referenceIfaceCache.get(key);
+  if (!iface) {
+    iface = COMInterface({
+      name: `IReference_${key.slice(1, 9)}`,
+      iid: key,
+      extends: IInspectable,
+      methods: [STDMETHOD(HRESULT, "get_Value", [c_void_p])],
+    });
+    referenceIfaceCache.set(key, iface);
+  }
+  return iface;
+}
+
+const rejectScalarStub = (outPtr: bigint | null): number => (!outPtr ? E_POINTER_HR : TYPE_E_TYPEMISMATCH_HR);
+
+const rejectArrayStub = (lenOut: bigint | null, dataOut: bigint | null): number => {
+  if (!lenOut || !dataOut) return E_POINTER_HR;
+  writeValue(BigInt(lenOut), c_uint32, 0);
+  writeValue(BigInt(dataOut), c_void_p, 0n);
+  return TYPE_E_TYPEMISMATCH_HR;
+};
+
+const customPropertyValueStubs: Readonly<Record<string, (...args: any[]) => number>> = {
+  get_Type(outPtr: bigint | null) {
+    if (!outPtr) return E_POINTER_HR;
+    writeValue(BigInt(outPtr), c_int32, PropertyType.OtherType);
+    return S_OK;
+  },
+  get_IsNumericScalar(outPtr: bigint | null) {
+    if (!outPtr) return E_POINTER_HR;
+    writeValue(BigInt(outPtr), c_uint8, 0);
+    return S_OK;
+  },
+  GetUInt8: rejectScalarStub,
+  GetInt16: rejectScalarStub,
+  GetUInt16: rejectScalarStub,
+  GetInt32: rejectScalarStub,
+  GetUInt32: rejectScalarStub,
+  GetInt64: rejectScalarStub,
+  GetUInt64: rejectScalarStub,
+  GetSingle: rejectScalarStub,
+  GetDouble: rejectScalarStub,
+  GetChar16: rejectScalarStub,
+  GetBoolean: rejectScalarStub,
+  GetString: rejectScalarStub,
+  GetGuid: rejectScalarStub,
+  GetDateTime: rejectScalarStub,
+  GetTimeSpan: rejectScalarStub,
+  GetPoint: rejectScalarStub,
+  GetSize: rejectScalarStub,
+  GetRect: rejectScalarStub,
+  GetUInt8Array: rejectArrayStub,
+  GetInt16Array: rejectArrayStub,
+  GetUInt16Array: rejectArrayStub,
+  GetInt32Array: rejectArrayStub,
+  GetUInt32Array: rejectArrayStub,
+  GetInt64Array: rejectArrayStub,
+  GetUInt64Array: rejectArrayStub,
+  GetSingleArray: rejectArrayStub,
+  GetDoubleArray: rejectArrayStub,
+  GetChar16Array: rejectArrayStub,
+  GetBooleanArray: rejectArrayStub,
+  GetStringArray: rejectArrayStub,
+  GetInspectableArray: rejectArrayStub,
+  GetGuidArray: rejectArrayStub,
+  GetDateTimeArray: rejectArrayStub,
+  GetTimeSpanArray: rejectArrayStub,
+  GetPointArray: rejectArrayStub,
+  GetSizeArray: rejectArrayStub,
+  GetRectArray: rejectArrayStub,
+};
+
+/**
+ * Create a custom agile WinRT `IReference<T>` COM object (also implementing
+ * `IPropertyValue` with `PropertyType.OtherType`, per the WinRT `IReference<T>`
+ * contract) for value types not covered by `PropertyValue` (custom WinRT enums
+ * and structs such as `Color`, `Thickness`, or `GridLength`).
+ */
+export function boxCustomReference(piid: string, writeToOut: (outAddr: bigint) => void): COMPointer {
+  const iface = getReferenceInterface(piid);
+  const impl = implementWinRT(
+    [iface, IPropertyValue],
+    {
+      ...customPropertyValueStubs,
+      get_Value(outPtr: bigint | null) {
+        if (!outPtr) return E_POINTER_HR;
+        writeToOut(BigInt(outPtr));
+        return S_OK;
+      },
+    },
+    { className: "Windows.Foundation.IReference" },
+  );
+  return impl.QueryInterface(iface);
+}
+
+/** Options for {@link marshalReferenceArg}. */
+export interface MarshalReferenceOptions {
+  /**
+   * When `true` (emitted for `IReference<Int64 | UInt64 | IntPtr | UIntPtr>`),
+   * `bigint` inputs are boxed as 64-bit scalar values via `createBoxed` rather
+   * than interpreted as raw native `IReference*` memory addresses.
+   */
+  readonly boxBigInt?: boolean;
+}
+
+/**
+ * Marshal a nullable WinRT `IReference<T>` argument (`Nullable<T>`). Accepts `null` / `undefined`,
+ * an unboxed JS value `T` (boxed via `createBoxed`), an existing `WinRTObject` / `COMPointer`
+ * (resolved to `piid` via `QueryInterface`), or (when `options?.boxBigInt` is not set) a raw
+ * native `bigint` `IReference<T>*` pointer address (`0n` for `NULL`).
+ */
+export function marshalReferenceArg<T>(
+  value: T | WinRTObject | COMPointer | bigint | null | undefined,
+  piid: string,
+  createBoxed: (val: T) => WinRTObject | COMPointer,
+  options?: MarshalReferenceOptions,
+): MarshalledWinRTPointer {
+  if (value === null || value === undefined) return { ptr: 0n, owned: null };
+  if (value instanceof WinRTObject || value instanceof COMPointer) {
+    return queryWinRTArgPointer(value, piid);
+  }
+  if (typeof value === "bigint" && !options?.boxBigInt) {
+    if (value === 0n) return { ptr: 0n, owned: null };
+    if (value < 0n || value < 0x10000n) {
+      throw new RangeError(`Invalid native WinRT IReference* pointer address (${value}n); use boxInt64()/boxUInt64()/boxTimeSpan() or a struct literal for 64-bit values`);
+    }
+    return { ptr: value, owned: null };
+  }
+  const boxed = createBoxed(value as T);
+  if (boxed instanceof COMPointer) {
+    const currentIid = boxed.interface?.iid?.toString();
+    if (currentIid && currentIid.toUpperCase() === piid.toUpperCase()) {
+      return { ptr: boxed.address, owned: boxed };
+    }
+    let qi: MarshalledWinRTPointer;
+    try {
+      qi = queryWinRTArgPointer(boxed, piid);
+    } catch (err) {
+      if (!boxed.released) boxed.Release();
+      throw err;
+    }
+    if (qi.owned) {
+      boxed.Release();
+      return qi;
+    }
+    return { ptr: boxed.address, owned: boxed };
+  }
+  let qi: MarshalledWinRTPointer;
+  try {
+    qi = queryWinRTArgPointer(boxed, piid);
+  } catch (err) {
+    if (!boxed.raw.released) boxed.raw.Release();
+    throw err;
+  }
+  if (qi.owned) {
+    if (!boxed.raw.released) boxed.raw.Release();
+    return qi;
+  }
+  return { ptr: boxed.address, owned: boxed.raw };
 }

@@ -106,6 +106,26 @@ export function vectorViewPiid(elementSignature: string): string {
   return computePiid(pinterfaceSignature(WINRT_GENERIC_GUIDS.IVectorView, [elementSignature]));
 }
 
+/** Compute the PIID of `IVector<T>` given T's WinRT signature. */
+export function vectorPiid(elementSignature: string): string {
+  return computePiid(pinterfaceSignature(WINRT_GENERIC_GUIDS.IVector, [elementSignature]));
+}
+
+/** Compute the PIID of `IReference<T>` given T's WinRT signature. */
+export function referencePiid(valueSignature: string): string {
+  return computePiid(pinterfaceSignature(WINRT_GENERIC_GUIDS.IReference, [valueSignature]));
+}
+
+/** Compute the PIID of `IMap<K, V>` given K and V's WinRT signatures. */
+export function mapPiid(keySignature: string, valueSignature: string): string {
+  return computePiid(pinterfaceSignature(WINRT_GENERIC_GUIDS.IMap, [keySignature, valueSignature]));
+}
+
+/** Compute the PIID of `IMapView<K, V>` given K and V's WinRT signatures. */
+export function mapViewPiid(keySignature: string, valueSignature: string): string {
+  return computePiid(pinterfaceSignature(WINRT_GENERIC_GUIDS.IMapView, [keySignature, valueSignature]));
+}
+
 /** Compute the PIID of `TypedEventHandler<TSender, TArgs>`. */
 export function typedEventHandlerPiid(senderSignature: string, argsSignature: string): string {
   return computePiid(pinterfaceSignature(WINRT_GENERIC_GUIDS.TypedEventHandler, [senderSignature, argsSignature]));

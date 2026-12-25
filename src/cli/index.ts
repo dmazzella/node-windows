@@ -3,12 +3,15 @@ import { rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import { defaultWin32WinMdPath } from "../win32/fetch.ts";
+import { defaultWinMdPaths } from "../winrt/metadata.ts";
 import { runFetchWin32Command, runWin32Command } from "./win32.ts";
 import { runWinRTCommand } from "./winrt.ts";
 
 const USAGE = `Usage:
   node-windows namespaces [--winmd <path>] [--winapp] [--win32] [--arch <x64|x86|arm64>] [--filter <substring>]
   node-windows info <namespace> [--winmd <path>] [--winapp] [--win32] [--arch <x64|x86|arm64>] [--filter <substring>]
+  node-windows search <symbol...> [--winmd <path>] [--winapp] [--win32] [--arch <x64|x86|arm64>] [--filter <nsSubstring>]
   node-windows generate <namespace...> [--out <dir>] [--winmd <path>] [--winapp] [--win32] [--arch <x64|x86|arm64>] [--only <Ns:T1,T2>] [--import <specifier>] [--js]
   node-windows fetch-win32 [--version <ver>] [--out <dir>] [--force]
 
@@ -28,6 +31,8 @@ Examples:
   node-windows generate Windows.Media.Ocr Windows.Globalization --out src/winrt
   node-windows fetch-win32
   node-windows namespaces --win32 --filter Direct2D
+  node-windows search LoadLibraryExW FreeLibrary --win32
+  node-windows search ContentDialog --winapp
   node-windows generate Windows.Win32.UI.WindowsAndMessaging --only Windows.Win32.UI.WindowsAndMessaging:GetSystemMetrics,GetWindowRect,SYSTEM_METRICS_INDEX --out src/win32`;
 
 function typePaths(specifier: string): Record<string, string[]> {
@@ -54,7 +59,7 @@ async function emitJavaScript(directory: string, files: readonly string[], speci
   try {
     ts = (await import("typescript")).default as typeof import("typescript");
   } catch {
-    throw new Error("--js requires the typescript package (npm install --save-dev typescript)");
+    throw new Error("--js requires typescript and @types/node (npm install --save-dev typescript @types/node)");
   }
   const program = ts.createProgram([...files], {
     target: ts.ScriptTarget.ES2022,
@@ -127,7 +132,7 @@ async function main(argv: readonly string[]): Promise<number> {
     });
   }
 
-  const isWin32 = values.win32 || (targets.length > 0 && targets.every((t) => t.startsWith("Windows.Win32.")));
+  const isWin32 = values.win32 || (command !== "search" && targets.length > 0 && targets.every((t) => t.startsWith("Windows.Win32.")));
   if (isWin32) {
     return runWin32Command(
       command,
@@ -146,6 +151,59 @@ async function main(argv: readonly string[]): Promise<number> {
       emitJavaScript,
       USAGE,
     );
+  }
+
+  // When `node-windows search <symbol>` is invoked without `--win32` or `--winapp` or `--winmd`,
+  // search System32 WinRT metadata (when present) AND cached Win32 metadata (when present locally).
+  if (command === "search" && !values.winapp && !values.winmd) {
+    if (targets.length === 0) {
+      console.error(USAGE);
+      return 1;
+    }
+    const hasWinRT = defaultWinMdPaths().length > 0;
+    const hasWin32 = Boolean(defaultWin32WinMdPath());
+    if (!hasWinRT && !hasWin32) {
+      throw new Error("No .winmd metadata files found. Run `node-windows fetch-win32`, pass `--winmd <path>`, or run on Windows 10/11.");
+    }
+    let rc = 0;
+    if (hasWinRT) {
+      rc = await runWinRTCommand(
+        command,
+        targets,
+        {
+          winmd: undefined,
+          winapp: false,
+          filter: values.filter,
+          out: values.out,
+          import: values.import,
+          only: values.only,
+          js: values.js,
+        },
+        emitJavaScript,
+        USAGE,
+      );
+    }
+    if (hasWin32) {
+      const w32Rc = await runWin32Command(
+        command,
+        targets,
+        {
+          winmd: undefined,
+          arch: values.arch,
+          version: values.version,
+          force: values.force,
+          filter: values.filter,
+          out: values.out,
+          import: values.import,
+          only: values.only,
+          js: values.js,
+        },
+        emitJavaScript,
+        USAGE,
+      );
+      if (rc === 0) rc = w32Rc;
+    }
+    return rc;
   }
 
   return runWinRTCommand(

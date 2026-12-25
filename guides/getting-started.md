@@ -32,7 +32,7 @@ npx node-windows info Windows.Media.Ocr
 # Generate TypeScript projections
 npx node-windows generate Windows.Media.Ocr Windows.Globalization Windows.Graphics.Imaging Windows.Storage.Streams --out src/winrt
 
-# Or emit compiled .js + .d.ts directly (requires typescript)
+# Or emit compiled .js + .d.ts directly (requires typescript and @types/node)
 npx node-windows generate Windows.Media.Ocr Windows.Globalization --out src/winrt --js
 ```
 
@@ -59,9 +59,12 @@ console.log("OCR max dimension:", OcrEngine.maxImageDimension);
 
 | Subpath                         | Exports                                                                                                                                                                                                                                                                      |
 | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@node-ctypes/windows`          | Full runtime (`WinRTObject`, `HSTRING`, `roInitialize`, `activateInstance`, `getActivationFactory`, async/event/collection helpers, `bootstrapWindowsAppRuntime`, `composeWinRTClass`, PIID helpers), metadata, codegen, plus re-exported `ctypes` and `comtypes` namespaces |
-| `@node-ctypes/windows/metadata` | Zero-dependency ECMA-335 `.winmd` parser (`Ecma335File`, `WinMdStore`, `defaultWinMdPaths`) and metadata model types                                                                                                                                                         |
-| `@node-ctypes/windows/codegen`  | Programmatic TypeScript generator (`generateNamespaceModule`, `writeNamespaceModules`)                                                                                                                                                                                       |
+| `@node-ctypes/windows`          | Full WinRT + Win32 runtime (`WinRTObject`, `Win32Structure`, `HSTRING`, `roInitialize`, `activateInstance`, `getActivationFactory`, async/event/collection/boxing helpers, `bootstrapWindowsAppRuntime`, `composeWinRTClass`, `createStaExecutor`, PIID helpers), metadata, codegen, plus re-exported `ctypes` and `comtypes` |
+| `@node-ctypes/windows/win32`    | Scoped Win32 runtime (`loadWin32Dll`, `Win32Structure`, `Win32Union`, `unwrapWin32*`, `implementCOM`, `createStaExecutor`, message loop & DPI helpers), `Win32MdStore`, `fetchWin32Metadata`, and Win32 codegen |
+| `@node-ctypes/windows/winrt`    | Scoped WinRT + Windows App SDK runtime, PIID calculator, `WinMdStore`, and WinRT codegen |
+| `@node-ctypes/windows/ecma335`  | Pure-TS ECMA-335 PE/CLI binary `.winmd` reader (`Ecma335File`, `BlobReader`, `TableId`, `ElementType`, signature decoders, and table row types) |
+| `@node-ctypes/windows/metadata` | Zero-dependency ECMA-335 + WinRT + Win32 metadata readers (`Ecma335File`, `WinMdStore`, `Win32MdStore`, `defaultWinMdPaths`, `defaultWin32WinMdPath`, `fetchWin32Metadata`) |
+| `@node-ctypes/windows/codegen`  | Programmatic TypeScript generators for both WinRT (`generateNamespaceModule`, `writeNamespaceModules`) and Win32 (`generateWin32NamespaceModule`, `writeWin32NamespaceModules`) |
 
 Re-exporting `ctypes` and `comtypes` from `@node-ctypes/windows` ensures generated projections always share a single `COMPointer` / `Structure` identity across monorepos and linked packages.
 

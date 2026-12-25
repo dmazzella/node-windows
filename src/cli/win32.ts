@@ -78,10 +78,30 @@ export async function runWin32Command(command: string, targets: readonly string[
     return 0;
   }
 
+  if (command === "search") {
+    if (targets.length === 0) {
+      console.error(usage);
+      return 1;
+    }
+    for (const query of targets) {
+      const matches = store.search(query, { namespaceFilter: options.filter });
+      for (const m of matches) {
+        console.log(`${m.namespace.padEnd(48)} ${m.kind.padEnd(11)} ${m.name}${m.detail ? ` (${m.detail})` : ""}`);
+      }
+    }
+    return 0;
+  }
+
   if (command === "generate") {
     if (targets.length === 0) {
       console.error(usage);
       return 1;
+    }
+    const safeNsRe = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$/;
+    for (const ns of targets) {
+      if (!safeNsRe.test(ns)) {
+        throw new Error(`Invalid Win32 namespace identifier: ${JSON.stringify(ns)}`);
+      }
     }
     const includeTypes = parseOnly(options.only);
     const directory = resolve(options.out ?? ".");

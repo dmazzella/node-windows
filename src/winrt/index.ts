@@ -7,6 +7,7 @@ export {
   coTaskMemFree,
   createHString,
   deleteHString,
+  duplicateHString,
   EventRegistrationToken,
   getActivationFactory,
   getActivationFactoryFromDll,
@@ -45,15 +46,21 @@ export {
   awaitWinRTAsyncWithProgress,
   createDelegateHandler,
   createTypedEventHandler,
+  createWinRTDelegate,
+  iterateIterable,
+  iterateMapView,
+  iterateVectorView,
   readIterable,
   readMapView,
   readReference,
   readVectorView,
   takeCoTaskMemBytes,
+  WinRTMap,
   WinRTVector,
+  wrapMap,
   wrapVector,
 } from "./runtime/async.ts";
-export type { AwaitAsyncOptions } from "./runtime/async.ts";
+export type { AwaitAsyncOptions, WinRTAsyncCallOptions, WrapCollectionOptions } from "./runtime/async.ts";
 
 export { composeWinRTClass, createWinRTAggregate, prepareWinRTSubclass } from "./runtime/aggregate.ts";
 export type { ComposableWinRTClass, ComposedWinRTInstance, PreparedWinRTSubclass, WinRTAggregate, WinRTAggregateOptions, WinRTDelegateSpec, WinRTOverrideBinding, WinRTOverrideSpec, WinRTSubclassOptions } from "./runtime/aggregate.ts";
@@ -73,7 +80,7 @@ export {
 } from "./runtime/bootstrap.ts";
 export type { WindowsAppRuntimeBootstrapOptions, WindowsAppRuntimeHandle, WindowsAppSdkInitOptions } from "./runtime/bootstrap.ts";
 
-export { queryWinRTArgPointer, unwrapWinRTPointer, WinRTObject, WinRTWeakRef } from "./runtime/object.ts";
+export { borrowWinRTInterface, queryWinRTArgPointer, unwrapWinRTPointer, WinRTObject, WinRTStruct, WinRTWeakRef } from "./runtime/object.ts";
 export type { MarshalledWinRTPointer } from "./runtime/object.ts";
 
 export { implementWinRT, TrustLevel } from "./runtime/implement.ts";
@@ -81,6 +88,8 @@ export type { ImplementWinRTOptions, TrustLevelValue, WinRTImplementation } from
 
 export {
   boxBoolean,
+  boxChar16,
+  boxCustomReference,
   boxDateTime,
   boxDouble,
   boxGuid,
@@ -102,11 +111,13 @@ export {
   getPropertyType,
   IPropertyValue,
   IPropertyValueStatics,
+  marshalInspectableArg,
+  marshalReferenceArg,
   PropertyType,
   unboxValue,
   winRTDateTimeToDate,
 } from "./runtime/boxing.ts";
-export type { PropertyTypeValue } from "./runtime/boxing.ts";
+export type { MarshalReferenceOptions, PropertyTypeValue, WinRTBoxableInput } from "./runtime/boxing.ts";
 
 export {
   asyncActionWithProgressCompletedHandlerPiid,
@@ -121,18 +132,22 @@ export {
   iterablePiid,
   keyValuePairSignature,
   mapIterablePiid,
+  mapPiid,
+  mapViewPiid,
   normalizeGuidLower,
   normalizeGuidUpper,
   pinterfaceSignature,
+  referencePiid,
   runtimeClassSignature,
   structSignature,
   typedEventHandlerPiid,
+  vectorPiid,
   vectorViewPiid,
   WINRT_GENERIC_GUIDS,
 } from "./runtime/piid.ts";
 
 export { defaultWinMdPaths, WinMdStore } from "./metadata.ts";
-export type { WinRTClassDef, WinRTDelegateDef, WinRTEnumDef, WinRTInterfaceDef, WinRTMethod, WinRTParam, WinRTStructDef, WinRTStructField, WinRTTypeDef, WinRTTypeRef } from "./metadata.ts";
+export type { WinRTClassDef, WinRTDelegateDef, WinRTEnumDef, WinRTInterfaceDef, WinRTMethod, WinRTParam, WinRTSearchMatch, WinRTStructDef, WinRTStructField, WinRTTypeDef, WinRTTypeRef } from "./metadata.ts";
 
 export { generateNamespaceModule, writeNamespaceModules } from "./codegen.ts";
 export type { GenerateOptions } from "./codegen.ts";

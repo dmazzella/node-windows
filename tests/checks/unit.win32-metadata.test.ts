@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
-import { defaultWin32WinMdPath, generateWin32NamespaceModule, Win32MdStore } from "../../dist/index.js";
+import { crc32, deflateRawSync } from "node:zlib";
+import { defaultWin32WinMdPath, fetchWin32Metadata, generateWin32NamespaceModule, Win32MdStore, writeWin32NamespaceModules } from "../../dist/index.js";
+import { extractFileFromZip } from "../../dist/win32/fetch.js";
 
 const win32Path = defaultWin32WinMdPath();
 
@@ -98,7 +103,7 @@ describe("Win32MdStore (Windows.Win32.winmd metadata reader & codegen)", { skip:
     assert.equal(wndEnum.callingConvention, "winapi");
   });
 
-  it("generates tree-shaken Win32 TypeScript with transitive dependencies, callOn, delegates, bitfields, PROPERTYKEY, and high-level COMMETHODs", () => {
+  it("generates tree-shaken Win32 TypeScript with transitive dependencies, callOn, delegates, bitfields, PROPERTYKEY, and high-level COMMETHODs", async () => {
     const store = new Win32MdStore(win32Path!, "x64");
     const code = generateWin32NamespaceModule(store, "Windows.Win32.UI.WindowsAndMessaging", {
       includeTypes: {
@@ -109,8 +114,8 @@ describe("Win32MdStore (Windows.Win32.winmd metadata reader & codegen)", { skip:
     assert.match(code, /export const GetWindowRect:/);
     assert.match(code, /async\(.*\): Promise<number>;/);
     assert.match(code, /callOn\(target: win32\$\.ctypes\.ExecutorTarget.*\): Promise<number>;/);
-    assert.match(code, /export const WNDENUMPROC = win32\$\.ctypes\.WINFUNCTYPE\(/);
-    assert.match(code, /export const SYSTEM_METRICS_INDEX = Object\.freeze\(/);
+    assert.match(code, /export const WNDENUMPROC = \/\* @__PURE__ \*\/ win32\$\.ctypes\.WINFUNCTYPE\(/);
+    assert.match(code, /export const SYSTEM_METRICS_INDEX = \/\* @__PURE__ \*\/ Object\.freeze\(/);
     // Transitive dependency Windows.Win32.Foundation.RECT should be inlined automatically
     assert.match(code, /class RECT extends win32\$\.ctypes\.Structure/);
     // Shared Win32 runtime helpers should be referenced instead of duplicated per file
@@ -129,7 +134,7 @@ describe("Win32MdStore (Windows.Win32.winmd metadata reader & codegen)", { skip:
     const audioCode = generateWin32NamespaceModule(store, "Windows.Win32.Media.Audio", {
       includeTypes: { "Windows.Win32.Media.Audio": ["PKEY_AudioEndpoint_FormFactor"] },
     });
-    assert.match(audioCode, /export const PKEY_AudioEndpoint_FormFactor: win32\$\.Win32PropertyKey = Object\.freeze\(/);
+    assert.match(audioCode, /export const PKEY_AudioEndpoint_FormFactor: win32\$\.Win32PropertyKey = \/\* @__PURE__ \*\/ Object\.freeze\(/);
 
     // High-level COM generation (COMMETHOD, propget, BSTR, VARIANT, CoClass)
     const accCode = generateWin32NamespaceModule(store, "Windows.Win32.UI.Accessibility", {
@@ -141,5 +146,147 @@ describe("Win32MdStore (Windows.Win32.winmd metadata reader & codegen)", { skip:
     assert.match(accCode, /readonly CurrentName: string;/);
     assert.match(accCode, /win32\$\.comtypes\.COMMETHOD\(\["propget"\], win32\$\.comtypes\.HRESULT, "CurrentName"/);
     assert.match(accCode, /win32\$\.comtypes\.VARIANT/);
+
+    // Fast cross-namespace Win32 symbol search
+    const loadLibMatches = store.search("LoadLibraryExW");
+    assert.ok(loadLibMatches.some((m) => m.namespace === "Windows.Win32.System.LibraryLoader" && m.kind === "function" && m.name === "LoadLibraryExW"));
+    const freeLibMatches = store.search("FreeLibrary");
+    assert.ok(freeLibMatches.some((m) => m.namespace === "Windows.Win32.Foundation" && m.kind === "function" && m.name === "FreeLibrary"));
+    const dpiConstMatches = store.search("DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2");
+    assert.equal(dpiConstMatches[0]?.namespace, "Windows.Win32.UI.HiDpi");
+    assert.equal(dpiConstMatches[0]?.kind, "constant");
+
+    // MAKEINTRESOURCE (`Win32StringArg` + `unwrapWin32WideString`), negative pseudo-handle widening (`| number`), and `Win32Structure` pointer pinning
+    const wmRichCode = generateWin32NamespaceModule(store, "Windows.Win32.UI.WindowsAndMessaging", {
+      includeTypes: {
+        "Windows.Win32.UI.WindowsAndMessaging": ["LoadCursorW", "WNDCLASSEXW", "WINDOWPOS", "IDC_ARROW", "HWND_TOPMOST"],
+      },
+    });
+    assert.match(wmRichCode, /win32\$\.unwrapWin32WideString\(lpCursorName\)/);
+    assert.match(wmRichCode, /class WNDCLASSEXW extends win32\$\.Win32Structure<WNDCLASSEXWFields>/);
+    assert.match(wmRichCode, /static _ptrFields_: Readonly<Record<string, win32\$\.Win32PtrFieldKind>> = \{ "lpfnWndProc": "ptr", "lpszMenuName": "utf16", "lpszClassName": "utf16" \};/);
+    assert.match(wmRichCode, /get lpszClassName\(\): bigint \| null;/);
+    assert.match(wmRichCode, /set lpszClassName\(value: win32\$\.Win32StringArg \| win32\$\.Win32PointerScalar\);/);
+    assert.match(wmRichCode, /set hwndInsertAfter\(value: .* \| number \| null\);/);
+
+    const hiDpiCode = generateWin32NamespaceModule(store, "Windows.Win32.UI.HiDpi", {
+      includeTypes: {
+        "Windows.Win32.UI.HiDpi": ["DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2", "SetProcessDpiAwarenessContext"],
+      },
+    });
+    assert.match(hiDpiCode, /value: DPI_AWARENESS_CONTEXT \| bigint \| number \| null/);
+
+    // `[In, Out]` ANSI `PSTR` (e.g. CreateProcessA lpCommandLine) wraps JS string via `unwrapWin32OutAnsiString`
+    const procACode = generateWin32NamespaceModule(store, "Windows.Win32.System.Threading", {
+      includeTypes: {
+        "Windows.Win32.System.Threading": ["CreateProcessA"],
+      },
+    });
+    assert.match(procACode, /win32\$\.unwrapWin32OutAnsiString\(lpCommandLine\)/);
+
+    // Arch-gated search & nested struct lookup must never poison `#typeCache` with wrong-arch structs (e.g. ARM64/x86 CONTEXT on x64)
+    const freshX64 = new Win32MdStore(win32Path!, "x64");
+    const ctxMatches = freshX64.search("CONTEXT", { namespaceFilter: "Diagnostics.Debug", includeMembers: false });
+    assert.ok(ctxMatches.some((m) => m.fullName === "Windows.Win32.System.Diagnostics.Debug.CONTEXT"));
+    const ctxType = freshX64.getType("Windows.Win32.System.Diagnostics.Debug.CONTEXT");
+    assert.equal(ctxType?.kind, "struct");
+    assert.ok(ctxType.fields.some((f) => f.name === "Rax"), "expected x64 CONTEXT register field Rax after search()");
+    assert.equal(ctxType.fields.some((f) => f.name === "X0"), false, "ARM64 register X0 must not leak into x64 CONTEXT");
+    const nestedCtx = freshX64.getType("Windows.Win32.System.Diagnostics.Debug.CONTEXT+_Anonymous_e__Union+_Anonymous_e__Struct");
+    assert.equal(nestedCtx?.kind, "struct");
+    assert.ok(nestedCtx.fields.some((f) => f.name === "Xmm0"), "nested CONTEXT struct must inherit enclosing x64 SupportedArchitecture");
+    assert.equal(nestedCtx.fields.some((f) => f.name === "X0"), false, "ARM64 nested register X0 must not leak on x64");
+
+    // `Windows.Win32.System.Com` builtin IUnknown/IDispatch re-exports & cross-namespace derived Win32 COM interfaces
+    const comNsCode = generateWin32NamespaceModule(store, "Windows.Win32.System.Com", {
+      includeTypes: { "Windows.Win32.System.Com": ["IUnknown", "IDispatch", "IStream"] },
+    });
+    assert.match(comNsCode, /export const IUnknown = win32\$\.comtypes\.IUnknown;/);
+    assert.match(comNsCode, /export const IDispatch = win32\$\.comtypes\.IDispatch;/);
+    assert.doesNotMatch(comNsCode, /const win32\$\.comtypes\./);
+
+    const d2dSibs = new Set(["Windows.Win32.Graphics.Direct2D", "Windows.Win32.Graphics.Direct2D.Common"]);
+    const d2dSinkCode = generateWin32NamespaceModule(store, "Windows.Win32.Graphics.Direct2D", {
+      siblingNamespaces: d2dSibs,
+      includeTypes: {
+        "Windows.Win32.Graphics.Direct2D": ["ID2D1GeometrySink"],
+        "Windows.Win32.Graphics.Direct2D.Common": ["ID2D1SimplifiedGeometrySink"],
+      },
+    });
+    assert.doesNotMatch(d2dSinkCode, /(?:interface|const)\s+ns_Windows_Win32_Graphics_Direct2D_Common\$\./);
+
+    // Fixed-size struct arrays (`BITMAPINFO.bmiColors`), 64-bit bitfields (`NET_LUID_LH`), and `UIntPtr` bitfields (`PSAPI_WORKING_SET_BLOCK`)
+    const gdiBmpCode = generateWin32NamespaceModule(store, "Windows.Win32.Graphics.Gdi", {
+      includeTypes: { "Windows.Win32.Graphics.Gdi": ["BITMAPINFO"] },
+    });
+    assert.match(gdiBmpCode, /bmiColors: ArrayLike<RGBQUAD> & \{ \[index: number\]: RGBQUAD \};/);
+
+    const ndisCode = generateWin32NamespaceModule(store, "Windows.Win32.NetworkManagement.Ndis", {
+      includeTypes: { "Windows.Win32.NetworkManagement.Ndis": ["NET_LUID_LH"] },
+    });
+    assert.match(ndisCode, /get NetLuidIndex\(\): number;/);
+    assert.match(ndisCode, /set NetLuidIndex\(value: number \| bigint\);/);
+
+    const psapiCode = generateWin32NamespaceModule(store, "Windows.Win32.System.ProcessStatus", {
+      includeTypes: { "Windows.Win32.System.ProcessStatus": ["PSAPI_WORKING_SET_BLOCK"] },
+    });
+    assert.match(psapiCode, /\["Protection", win32\$\.ctypes\.c_size_t, 5\]/);
+
+    // Win32 COM `[Out] PWSTR` binds `c_void_p` (`Buffer | ArrayBufferView | bigint | null`) while `[In] PCWSTR` binds `c_wchar_p` (`string | null`)
+    const shellComCode = generateWin32NamespaceModule(store, "Windows.Win32.UI.Shell", {
+      includeTypes: { "Windows.Win32.UI.Shell": ["IShellLinkW"] },
+    });
+    assert.match(shellComCode, /\[\["in"\], win32\$\.ctypes\.c_void_p, "pszFile"\]/);
+    assert.match(shellComCode, /GetPath\(pszFile: Buffer \| ArrayBufferView \| bigint \| null,/);
+    assert.match(shellComCode, /SetPath\(pszFile: string \| null\)/);
+
+    // Path-traversal and ZIP integrity checks (including valid 4-part NuGet version support)
+    assert.throws(() => writeWin32NamespaceModules(store, ["../escape"], "out"), /Invalid Win32 namespace/);
+    await assert.rejects(() => fetchWin32Metadata({ version: "../../evil" }), /Invalid NuGet package version/);
+    const tmp4PartDir = join(tmpdir(), `node-win32-4part-${process.pid}`);
+    const ver4Part = "71.0.60.1-preview";
+    mkdirSync(join(tmp4PartDir, ver4Part), { recursive: true });
+    try {
+      writeFileSync(join(tmp4PartDir, ver4Part, "Windows.Win32.winmd"), Buffer.alloc(128, 0x42));
+      const ok4 = await fetchWin32Metadata({ version: ver4Part, cacheDir: tmp4PartDir });
+      assert.equal(ok4.cached, true);
+      assert.equal(ok4.version, ver4Part);
+    } finally {
+      rmSync(tmp4PartDir, { recursive: true, force: true });
+    }
+
+    // Minimal valid vs CRC-corrupted ZIP buffer check for `extractFileFromZip`
+    const payload = Buffer.from("BSJB-mock-winmd-payload-bytes-for-zip-crc32-verification");
+    const deflated = deflateRawSync(payload);
+    const fname = Buffer.from("metadata/Windows.Win32.winmd", "utf8");
+    const localHdr = Buffer.alloc(30 + fname.length);
+    localHdr.writeUInt32LE(0x04034b50, 0);
+    localHdr.writeUInt16LE(8, 8); // deflate
+    localHdr.writeUInt32LE(crc32(payload) >>> 0, 14);
+    localHdr.writeUInt32LE(deflated.length, 18);
+    localHdr.writeUInt32LE(payload.length, 22);
+    localHdr.writeUInt16LE(fname.length, 26);
+    fname.copy(localHdr, 30);
+    const cdOffset = localHdr.length + deflated.length;
+    const cdHdr = Buffer.alloc(46 + fname.length);
+    cdHdr.writeUInt32LE(0x02014b50, 0);
+    cdHdr.writeUInt16LE(8, 10);
+    cdHdr.writeUInt32LE(crc32(payload) >>> 0, 16);
+    cdHdr.writeUInt32LE(deflated.length, 20);
+    cdHdr.writeUInt32LE(payload.length, 24);
+    cdHdr.writeUInt16LE(fname.length, 28);
+    cdHdr.writeUInt32LE(0, 42);
+    fname.copy(cdHdr, 46);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(1, 8);
+    eocd.writeUInt16LE(1, 10);
+    eocd.writeUInt32LE(cdHdr.length, 12);
+    eocd.writeUInt32LE(cdOffset, 16);
+    const goodZip = Buffer.concat([localHdr, deflated, cdHdr, eocd]);
+    assert.deepEqual(extractFileFromZip(goodZip, "Windows.Win32.winmd"), payload);
+    const badCrcZip = Buffer.from(goodZip);
+    badCrcZip.writeUInt32LE((crc32(payload) ^ 0xffffffff) >>> 0, cdOffset + 16);
+    assert.throws(() => extractFileFromZip(badCrcZip, "Windows.Win32.winmd"), /CRC-32/);
   });
 });

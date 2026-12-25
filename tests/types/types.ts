@@ -5,23 +5,40 @@ import type {
   GenerateWin32Options,
   ImplementCOMOptions,
   ImplementWinRTOptions,
+  MarshalReferenceOptions,
   PropertyTypeValue,
+  StaExecutor,
+  StaExecutorOptions,
   TrustLevelValue,
   Win32Arch,
   Win32Bitfield,
   Win32CallbackArg,
   Win32MdStore,
+  Win32PointerScalar,
   Win32PropertyKey,
+  Win32PtrFieldKind,
+  Win32SearchMatch,
+  Win32StringArg,
   WinMdStore,
+  WinRTAsyncCallOptions,
+  WinRTBoxableInput,
   WinRTImplementation,
+  WinRTMap,
   WinRTObject,
+  WinRTSearchMatch,
   WinRTWeakRef,
+  WrapCollectionOptions,
 } from "../../dist/index.js";
 import {
   asyncOperationPiid,
+  borrowWinRTInterface,
+  boxChar16,
+  boxCustomReference,
   boxString,
   boxValue,
   computePiid,
+  createStaExecutor,
+  createWinRTDelegate,
   defaultWin32Arch,
   defaultWin32WinMdPath,
   fetchWin32Metadata,
@@ -30,11 +47,46 @@ import {
   getPropertyType,
   implementCOM,
   implementWinRT,
+  iterateIterable,
+  iterateMapView,
+  iterateVectorView,
+  mapPiid,
+  mapViewPiid,
+  marshalInspectableArg,
+  marshalReferenceArg,
   PropertyType,
+  referencePiid,
   TrustLevel,
   typedEventHandlerPiid,
   unboxValue,
+  unwrapWin32AnsiString,
+  unwrapWin32OutAnsiString,
+  unwrapWin32WideString,
+  vectorPiid,
+  Win32Structure,
+  Win32Union,
+  WinRTStruct,
+  wrapMap,
+  wrapVector,
 } from "../../dist/index.js";
+import type {
+  ConstantRow,
+  EventMapRow,
+  EventRow,
+  FieldRow,
+  GenericParamRow,
+  InterfaceImplRow,
+  MemberRefRow,
+  MethodDefRow,
+  MethodSemanticsRow,
+  ParamRow,
+  PropertyMapRow,
+  PropertyRow,
+  TableIdValue,
+  TypeRefRow,
+  TypeSpecRow,
+} from "../../dist/ecma335/index.js";
+import type { FieldRow as MetaFieldRow, TableIdValue as MetaTableIdValue } from "../../dist/metadata/index.js";
 import { Ecma335File, TableId } from "../../dist/ecma335/index.js";
 import { loadWin32Dll, unwrapWin32Pointer } from "../../dist/win32/index.js";
 import { WinRTObject as WinRTObjectSub } from "../../dist/winrt/index.js";
@@ -63,7 +115,43 @@ export function typeCheck(store: WinMdStore, win32: Win32MdStore, obj: WinRTObje
   const _bf: Win32Bitfield | null = null;
   const _pk: Win32PropertyKey | null = null;
   const _impl: WinRTImplementation | null = null;
+  const _callOpts: WinRTAsyncCallOptions = { timeoutMs: 0 };
+  const _boxIn: WinRTBoxableInput = "auto";
+  const _wrapOpts: WrapCollectionOptions = { addRef: true };
+  const _rtMatches: WinRTSearchMatch[] = store.search("OcrEngine");
+  const _w32Matches: Win32SearchMatch[] = win32.search("LoadLibraryExW");
+  const _staOpts: StaExecutorOptions = { name: "test-sta" };
+  const _sta: StaExecutor | null = null;
+  const _strArg: Win32StringArg = 32512;
+  const _ptrScalar: Win32PointerScalar | null = null;
+  const _ptrKind: Win32PtrFieldKind = "utf16";
+  const _mapRef: WinRTMap<string, unknown> | null = null;
+  const _mRefOpts: MarshalReferenceOptions = { boxBigInt: true };
+  const _tidVal: TableIdValue = TableId.TypeDef;
+  const _metaTid: MetaTableIdValue = _tidVal;
+  const _ecmaRows: [
+    ConstantRow?,
+    EventMapRow?,
+    EventRow?,
+    FieldRow?,
+    MetaFieldRow?,
+    GenericParamRow?,
+    InterfaceImplRow?,
+    MemberRefRow?,
+    MethodDefRow?,
+    MethodSemanticsRow?,
+    ParamRow?,
+    PropertyMapRow?,
+    PropertyRow?,
+    TypeRefRow?,
+    TypeSpecRow?,
+  ] = [];
   void [
+    _mRefOpts,
+    _metaTid,
+    _ecmaRows,
+    createWinRTDelegate,
+    WinRTStruct,
     _a,
     _b,
     _c,
@@ -86,7 +174,27 @@ export function typeCheck(store: WinMdStore, win32: Win32MdStore, obj: WinRTObje
     TableId.TypeDef,
     loadWin32Dll,
     unwrapWin32Pointer,
+    unwrapWin32WideString,
+    unwrapWin32AnsiString,
+    unwrapWin32OutAnsiString,
+    Win32Structure,
+    Win32Union,
+    createStaExecutor,
     WinRTObjectSub,
+    borrowWinRTInterface,
+    boxChar16,
+    boxCustomReference,
+    marshalInspectableArg,
+    marshalReferenceArg,
+    vectorPiid,
+    referencePiid,
+    mapPiid,
+    mapViewPiid,
+    wrapVector,
+    wrapMap,
+    iterateIterable,
+    iterateMapView,
+    iterateVectorView,
     implementCOM,
     implementWinRT,
     _comOpts,
@@ -96,6 +204,17 @@ export function typeCheck(store: WinMdStore, win32: Win32MdStore, obj: WinRTObje
     _bf,
     _pk,
     _impl,
+    _callOpts,
+    _boxIn,
+    _wrapOpts,
+    _rtMatches,
+    _w32Matches,
+    _staOpts,
+    _sta,
+    _strArg,
+    _ptrScalar,
+    _ptrKind,
+    _mapRef,
   ];
   return generateNamespaceModule(store, "Windows.Media.Ocr", opts);
 }

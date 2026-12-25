@@ -97,6 +97,15 @@ export interface WinRTClassDef {
 
 export type WinRTTypeDef = WinRTEnumDef | WinRTStructDef | WinRTInterfaceDef | WinRTDelegateDef | WinRTClassDef;
 
+/** Result entry returned by {@link WinMdStore.search}. */
+export interface WinRTSearchMatch {
+  readonly namespace: string;
+  readonly kind: WinRTTypeDef["kind"] | "method" | "enumMember";
+  readonly name: string;
+  readonly fullName: string;
+  readonly detail?: string;
+}
+
 const TYPE_SEMANTICS_INTERFACE = 0x00000020;
 const PARAM_FLAG_OUT = 0x0002;
 const METHOD_SPECIAL_NAME = 0x0800;
@@ -242,7 +251,9 @@ export class WinMdStore {
         const cached = this.#namedSignatures.get(ref.fullName);
         if (cached !== undefined) return cached;
         const def = this.#types.get(ref.fullName);
-        if (!def) return `rc(${ref.fullName};cinterface(IInspectable))`;
+        if (!def) {
+          throw new Error(`WinRT type ${ref.fullName} not found in loaded WinMdStore; ensure all referenced .winmd files are loaded`);
+        }
         let sig: string;
         switch (def.kind) {
           case "enum":
@@ -295,6 +306,85 @@ export class WinMdStore {
       return computePiid(this.typeSignature(ref));
     }
     return null;
+  }
+
+  /**
+   * Search across all loaded `.winmd` files for types, methods, or enum members
+   * matching `query` (case-insensitive substring, exact name matches ranked first).
+   */
+  search(query: string, options: { readonly namespaceFilter?: string; readonly includeMembers?: boolean; readonly limit?: number } = {}): WinRTSearchMatch[] {
+    const needle = query.trim().toLowerCase();
+    if (!needle) return [];
+    const limit = Math.max(0, options.limit ?? 200);
+    if (limit === 0) return [];
+    const nsFilter = options.namespaceFilter?.toLowerCase();
+    const includeMembers = options.includeMembers ?? true;
+    const isQualified = needle.includes(".");
+
+    const exact: WinRTSearchMatch[] = [];
+    const partial: WinRTSearchMatch[] = [];
+    const push = (isExact: boolean, item: WinRTSearchMatch) => {
+      if (isExact) exact.push(item);
+      else partial.push(item);
+    };
+
+    for (const ns of this.listNamespaces()) {
+      if (nsFilter && !ns.toLowerCase().includes(nsFilter)) continue;
+      for (const t of this.getNamespace(ns)) {
+        const lowerName = t.name.toLowerCase();
+        const lowerFull = t.fullName.toLowerCase();
+        if (lowerName.includes(needle) || (isQualified && lowerFull.includes(needle))) {
+          const detail =
+            t.kind === "interface" || t.kind === "delegate"
+              ? t.guid ?? undefined
+              : t.kind === "class"
+                ? `${t.staticInterfaces.length} static, ${t.interfaces.length} interfaces`
+                : t.kind === "enum"
+                  ? `${t.members.length} values`
+                  : `${t.fields.length} fields`;
+          push(lowerName === needle || lowerFull === needle, { namespace: ns, kind: t.kind, name: t.name, fullName: t.fullName, detail });
+        }
+        if (!includeMembers) continue;
+        if (t.kind === "interface") {
+          const owner = t.exclusiveTo ? t.exclusiveTo.slice(t.exclusiveTo.lastIndexOf(".") + 1) : t.name;
+          for (const m of t.methods) {
+            const mLower = m.abiName.toLowerCase();
+            const displayName = `${owner}.${m.abiName}`;
+            const displayLower = displayName.toLowerCase();
+            const fullMethod = `${t.fullName}.${m.abiName}`;
+            const fullMethodLower = fullMethod.toLowerCase();
+            if (mLower.includes(needle) || (isQualified && (displayLower.includes(needle) || fullMethodLower.includes(needle)))) {
+              push(mLower === needle || displayLower === needle || fullMethodLower === needle, {
+                namespace: ns,
+                kind: "method",
+                name: displayName,
+                fullName: fullMethod,
+                detail: t.exclusiveTo ? `via ${t.name}` : undefined,
+              });
+            }
+          }
+        } else if (t.kind === "enum") {
+          for (const member of t.members) {
+            const memLower = member.name.toLowerCase();
+            const displayName = `${t.name}.${member.name}`;
+            const displayLower = displayName.toLowerCase();
+            const fullMem = `${t.fullName}.${member.name}`;
+            const fullMemLower = fullMem.toLowerCase();
+            if (memLower.includes(needle) || (isQualified && (displayLower.includes(needle) || fullMemLower.includes(needle)))) {
+              push(memLower === needle || displayLower === needle || fullMemLower === needle, {
+                namespace: ns,
+                kind: "enumMember",
+                name: displayName,
+                fullName: fullMem,
+                detail: `= ${member.value}`,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    return [...exact, ...partial].slice(0, limit);
   }
 
   #indexFile(file: Ecma335File): void {
@@ -377,7 +467,8 @@ export class WinMdStore {
       return [];
     };
 
-    const resolveSigType = (sig: SigType, gpNames: readonly string[]): WinRTTypeRef => {
+    const resolveSigType = (sig: SigType, gpNames: readonly string[], depth = 0): WinRTTypeRef => {
+      if (depth > 64) throw new RangeError("Cyclic or excessively nested WinRT TypeSpec signature");
       switch (sig.kind) {
         case "primitive":
           switch (sig.code) {
@@ -421,7 +512,7 @@ export class WinMdStore {
         case "type": {
           if (sig.token.table === TableId.TypeSpec) {
             const spec = file.getTypeSpec(sig.token.row);
-            return resolveSigType(readSigType(new BlobReader(spec.signature)), gpNames);
+            return resolveSigType(readSigType(new BlobReader(spec.signature)), gpNames, depth + 1);
           }
           const fullName = resolveTypeDefOrRefName(sig.token);
           if (fullName === "System.Guid") return { kind: "primitive", name: "Guid" };
@@ -434,15 +525,15 @@ export class WinMdStore {
           return {
             kind: "genericInst",
             fullName,
-            args: sig.args.map((a) => resolveSigType(a, gpNames)),
+            args: sig.args.map((a) => resolveSigType(a, gpNames, depth + 1)),
           };
         }
         case "szArray":
         case "fixedArray":
-          return { kind: "array", element: resolveSigType(sig.element, gpNames) };
+          return { kind: "array", element: resolveSigType(sig.element, gpNames, depth + 1) };
         case "byRef":
         case "ptr":
-          return resolveSigType(sig.inner, gpNames);
+          return resolveSigType(sig.inner, gpNames, depth + 1);
         case "fnPtr":
           return { kind: "primitive", name: "IntPtr" };
         case "genericVar":
@@ -453,7 +544,7 @@ export class WinMdStore {
     const resolveInterfaceRef = (token: CodedIndex, gpNames: readonly string[]): WinRTTypeRef => {
       if (token.table === TableId.TypeSpec) {
         const spec = file.getTypeSpec(token.row);
-        return resolveSigType(readSigType(new BlobReader(spec.signature)), gpNames);
+        return resolveSigType(readSigType(new BlobReader(spec.signature)), gpNames, 1);
       }
       return { kind: "named", fullName: resolveTypeDefOrRefName(token) };
     };

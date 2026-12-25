@@ -172,6 +172,15 @@ export interface Win32NamespaceContent {
   readonly coclasses: readonly Win32CoClassDef[];
 }
 
+/** Result entry returned by {@link Win32MdStore.search}. */
+export interface Win32SearchMatch {
+  readonly namespace: string;
+  readonly kind: "function" | "constant" | "struct" | "union" | "enum" | "enumMember" | "typedef" | "interface" | "coclass" | "delegate";
+  readonly name: string;
+  readonly fullName: string;
+  readonly detail?: string;
+}
+
 const TYPE_SEMANTICS_INTERFACE = 0x00000020;
 const TYPE_LAYOUT_MASK = 0x00000018;
 const TYPE_LAYOUT_EXPLICIT = 0x00000010;
@@ -319,12 +328,13 @@ export class Win32MdStore {
     }
 
     const tdCount = f.rowCount(TableId.TypeDef);
-    const computeFullName = (row: number): string => {
+    const computeFullName = (row: number, depth = 0): string => {
+      if (depth > 64) throw new RangeError("Cyclic NestedClass chain in Win32 metadata");
       const cached = this.#fullNameByTypeDef.get(row);
       if (cached !== undefined) return cached;
       const td = f.getTypeDef(row);
       const enclosing = this.#enclosingByNested.get(row);
-      const full = enclosing !== undefined ? `${computeFullName(enclosing)}+${td.name}` : td.namespace ? `${td.namespace}.${td.name}` : td.name;
+      const full = enclosing !== undefined ? `${computeFullName(enclosing, depth + 1)}+${td.name}` : td.namespace ? `${td.namespace}.${td.name}` : td.name;
       this.#fullNameByTypeDef.set(row, full);
       return full;
     };
@@ -406,10 +416,11 @@ export class Win32MdStore {
     }
   }
 
-  #resolveTypeRefFullName(row: number): string {
+  #resolveTypeRefFullName(row: number, depth = 0): string {
+    if (depth > 64) throw new RangeError("Cyclic TypeRef resolutionScope in Win32 metadata");
     const tr = this.file.getTypeRef(row);
     if (tr.resolutionScope.table === TableId.TypeRef) {
-      return `${this.#resolveTypeRefFullName(tr.resolutionScope.row)}+${tr.name}`;
+      return `${this.#resolveTypeRefFullName(tr.resolutionScope.row, depth + 1)}+${tr.name}`;
     }
     return tr.namespace ? `${tr.namespace}.${tr.name}` : tr.name;
   }
@@ -431,12 +442,20 @@ export class Win32MdStore {
     return name;
   }
 
-  #archMaskFor(table: number, row: number): number {
+  #archMaskFor(table: number, row: number, depth = 0): number {
+    if (depth > 64) return Win32ArchFlag.All;
     const attrs = this.#attrsByParent.get(`${table}:${row}`);
-    if (!attrs) return Win32ArchFlag.All;
-    for (const ca of attrs) {
-      if (this.#getAttrName(ca) === "Windows.Win32.Foundation.Metadata.SupportedArchitectureAttribute" && ca.value.length >= 6) {
-        return ca.value.readUInt32LE(2);
+    if (attrs) {
+      for (const ca of attrs) {
+        if (this.#getAttrName(ca) === "Windows.Win32.Foundation.Metadata.SupportedArchitectureAttribute" && ca.value.length >= 6) {
+          return ca.value.readUInt32LE(2);
+        }
+      }
+    }
+    if (table === TableId.TypeDef) {
+      const enclosing = this.#enclosingByNested.get(row);
+      if (enclosing !== undefined) {
+        return this.#archMaskFor(TableId.TypeDef, enclosing, depth + 1);
       }
     }
     return Win32ArchFlag.All;
@@ -463,7 +482,8 @@ export class Win32MdStore {
     return attrs.some((ca) => this.#getAttrName(ca).endsWith(suffix));
   }
 
-  #resolveSigType(sig: SigType): Win32TypeRef {
+  #resolveSigType(sig: SigType, depth = 0): Win32TypeRef {
+    if (depth > 64) throw new RangeError("Cyclic or excessively nested Win32 TypeSpec signature");
     switch (sig.kind) {
       case "primitive":
         switch (sig.code) {
@@ -503,7 +523,7 @@ export class Win32MdStore {
       case "type": {
         if (sig.token.table === TableId.TypeSpec) {
           const spec = this.file.getTypeSpec(sig.token.row);
-          return this.#resolveSigType(readSigType(new BlobReader(spec.signature)));
+          return this.#resolveSigType(readSigType(new BlobReader(spec.signature)), depth + 1);
         }
         const fullName = this.#resolveTypeDefOrRefName(sig.token);
         if (fullName === "System.Guid") return { kind: "primitive", name: "Guid" };
@@ -511,11 +531,15 @@ export class Win32MdStore {
       }
       case "ptr":
       case "byRef":
-        return { kind: "ptr", inner: this.#resolveSigType(sig.inner) };
+        return { kind: "ptr", inner: this.#resolveSigType(sig.inner, depth + 1) };
       case "fixedArray":
-        return { kind: "fixedArray", element: this.#resolveSigType(sig.element), length: sig.sizes[0] ?? 1 };
+        return {
+          kind: "fixedArray",
+          element: this.#resolveSigType(sig.element, depth + 1),
+          length: sig.sizes.length > 0 ? sig.sizes.reduce((a, b) => a * b, 1) : 1,
+        };
       case "szArray":
-        return { kind: "ptr", inner: this.#resolveSigType(sig.element) };
+        return { kind: "ptr", inner: this.#resolveSigType(sig.element, depth + 1) };
       case "fnPtr":
         return { kind: "fnPtr" };
       case "genericInst":
@@ -914,5 +938,180 @@ export class Win32MdStore {
     const content: Win32NamespaceContent = { namespace, functions, constants, enums, typedefs, structs, delegates, interfaces, coclasses };
     this.#namespaceCache.set(namespace, content);
     return content;
+  }
+
+  /**
+   * Fast symbol search across all Win32 namespaces in `Windows.Win32.winmd`
+   * (functions, constants, structs, unions, enums, enum members, typedefs, COM
+   * interfaces, coclasses, and delegates). Scans raw ECMA-335 string table names
+   * first and decodes metadata only for matching rows.
+   */
+  search(query: string, options: { readonly namespaceFilter?: string; readonly includeMembers?: boolean; readonly limit?: number } = {}): Win32SearchMatch[] {
+    const needle = query.trim().toLowerCase();
+    if (!needle) return [];
+    const limit = Math.max(0, options.limit ?? 200);
+    if (limit === 0) return [];
+    this.#ensureTablesIndexed();
+
+    const nsFilter = options.namespaceFilter?.toLowerCase();
+    const includeMembers = options.includeMembers ?? true;
+    const isQualified = needle.includes(".");
+    const f = this.file;
+
+    const exact: Win32SearchMatch[] = [];
+    const partial: Win32SearchMatch[] = [];
+    const matchesNeedle = (shortLower: string, fullLower: string): { readonly matched: boolean; readonly isExact: boolean } => {
+      if (shortLower.includes(needle)) return { matched: true, isExact: shortLower === needle };
+      if (isQualified && fullLower.includes(needle)) return { matched: true, isExact: fullLower === needle };
+      return { matched: false, isExact: false };
+    };
+    const push = (isExact: boolean, item: Win32SearchMatch) => {
+      if (isExact) exact.push(item);
+      else partial.push(item);
+    };
+
+    for (const ns of this.listNamespaces()) {
+      if (nsFilter && !ns.toLowerCase().includes(nsFilter)) continue;
+      const nsLower = ns.toLowerCase();
+      const rows = this.#typeDefsByNamespace.get(ns) ?? [];
+      const seenTypes = new Set<string>();
+      const seenFuncs = new Set<string>();
+      const seenConsts = new Set<string>();
+
+      for (const row of rows) {
+        if (!this.#matchesArch(this.#archMaskFor(TableId.TypeDef, row))) continue;
+        const td = f.getTypeDef(row);
+        if (td.name === "Apis") {
+          const mRange = this.#methodRange(td);
+          for (let mRow = mRange.start; mRow < mRange.end; mRow++) {
+            const md = f.getMethodDef(mRow);
+            if (seenFuncs.has(md.name)) continue;
+            const mLower = md.name.toLowerCase();
+            const mMatch = matchesNeedle(mLower, `${nsLower}.${mLower}`);
+            if (!mMatch.matched) continue;
+            if (!this.#matchesArch(this.#archMaskFor(TableId.MethodDef, mRow))) continue;
+            const im = this.#implMapByMethod.get(mRow);
+            if (!im) continue;
+            const dll = this.#moduleNames.get(im.importScope) ?? "";
+            if (!dll || dll.toUpperCase() === "FORCEINLINE") continue;
+            seenFuncs.add(md.name);
+            push(mMatch.isExact, {
+              namespace: ns,
+              kind: "function",
+              name: md.name,
+              fullName: `${ns}.${md.name}`,
+              detail: `${dll}!${im.importName || md.name}`,
+            });
+          }
+
+          const fRange = this.#fieldRange(td);
+          for (let fRow = fRange.start; fRow < fRange.end; fRow++) {
+            const fld = f.getField(fRow);
+            if ((fld.flags & FIELD_STATIC) === 0 || seenConsts.has(fld.name)) continue;
+            const cLower = fld.name.toLowerCase();
+            const cMatch = matchesNeedle(cLower, `${nsLower}.${cLower}`);
+            if (!cMatch.matched) continue;
+            if (!this.#matchesArch(this.#archMaskFor(TableId.Field, fRow))) continue;
+            let detail: string | undefined;
+            if ((fld.flags & FIELD_LITERAL) !== 0) {
+              const cRow = this.#constantByField.get(fRow);
+              if (cRow) {
+                const val = readConstantBlob(cRow.type, cRow.value);
+                if (val !== null) detail = `= ${typeof val === "string" ? JSON.stringify(val) : String(val)}`;
+              }
+            } else {
+              const guid = this.#guidFor(TableId.Field, fRow);
+              if (guid) {
+                detail = guid;
+              } else {
+                const attrs = this.#attrsByParent.get(`${TableId.Field}:${fRow}`);
+                if (attrs) {
+                  for (const ca of attrs) {
+                    if (this.#getAttrName(ca).endsWith(".ConstantAttribute")) {
+                      const txt = parseFirstStringAttr(ca.value);
+                      if (txt !== null && (/^-?\d+$/.test(txt.trim()) || parsePropertyKeyConstant(txt) !== null)) {
+                        detail = `= ${txt.trim()}`;
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            if (detail === undefined) continue;
+            seenConsts.add(fld.name);
+            push(cMatch.isExact, {
+              namespace: ns,
+              kind: "constant",
+              name: fld.name,
+              fullName: `${ns}.${fld.name}`,
+              detail,
+            });
+          }
+          continue;
+        }
+
+        if (seenTypes.has(td.name)) continue;
+        const tLower = td.name.toLowerCase();
+        const tMatch = matchesNeedle(tLower, `${nsLower}.${tLower}`);
+        const isEnumTd = includeMembers && this.#resolveTypeDefOrRefName(td.extends) === "System.Enum";
+        if (!tMatch.matched && !isEnumTd) continue;
+
+        if (tMatch.matched) {
+          const def = this.#decodeTypeDefRow(row);
+          if (!def) continue;
+          seenTypes.add(td.name);
+          this.#typeCache.set(def.fullName, def);
+          const kind: Win32SearchMatch["kind"] = def.kind === "struct" ? (def.isUnion ? "union" : "struct") : def.kind;
+          const detail =
+            def.kind === "interface"
+              ? `${def.guid ?? ""} (${def.methods.length} methods)`.trim()
+              : def.kind === "coclass"
+                ? def.guid
+                : def.kind === "struct"
+                  ? `${def.fields.length} fields`
+                  : def.kind === "enum"
+                    ? `${def.members.length} values`
+                    : undefined;
+          push(tMatch.isExact, { namespace: ns, kind, name: def.name, fullName: def.fullName, detail });
+          if (def.kind === "enum" && includeMembers) {
+            for (const m of def.members) {
+              const memLower = m.name.toLowerCase();
+              const qualLower = `${tLower}.${memLower}`;
+              const memMatch = matchesNeedle(memLower, `${nsLower}.${qualLower}`);
+              if (memMatch.matched || (isQualified && qualLower.includes(needle))) {
+                push(memMatch.isExact || qualLower === needle, {
+                  namespace: ns,
+                  kind: "enumMember",
+                  name: `${def.name}.${m.name}`,
+                  fullName: `${def.fullName}.${m.name}`,
+                  detail: `= ${String(m.value)}`,
+                });
+              }
+            }
+          }
+        } else if (isEnumTd) {
+          const fRange = this.#fieldRange(td);
+          for (let fRow = fRange.start; fRow < fRange.end; fRow++) {
+            const fld = f.getField(fRow);
+            if ((fld.flags & FIELD_LITERAL) === 0) continue;
+            const memLower = fld.name.toLowerCase();
+            const qualLower = `${tLower}.${memLower}`;
+            const memMatch = matchesNeedle(memLower, `${nsLower}.${qualLower}`);
+            if (!memMatch.matched && !(isQualified && qualLower.includes(needle))) continue;
+            const cRow = this.#constantByField.get(fRow);
+            const val = cRow ? readConstantBlob(cRow.type, cRow.value) : null;
+            push(memMatch.isExact || qualLower === needle, {
+              namespace: ns,
+              kind: "enumMember",
+              name: `${td.name}.${fld.name}`,
+              fullName: `${ns}.${td.name}.${fld.name}`,
+              detail: val !== null ? `= ${String(val)}` : undefined,
+            });
+          }
+        }
+      }
+    }
+
+    return [...exact, ...partial].slice(0, limit);
   }
 }

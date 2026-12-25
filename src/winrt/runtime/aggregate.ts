@@ -1,11 +1,12 @@
-import { addressof, array, c_int32, c_uint32, c_void_p, memmove, WINFUNCTYPE, writeValue } from "node-ctypes";
+import { addressof, array, byref, c_int32, c_uint32, c_void_p, memmove, WINFUNCTYPE, writeValue } from "node-ctypes";
 import { COMInterface, COMPointer, E_FAIL, E_NOINTERFACE, HRESULT, S_OK, STDMETHOD, sync } from "@node-ctypes/comtypes";
 import type { InterfaceDef } from "@node-ctypes/comtypes";
 import { createHString } from "./native.ts";
-import { WinRTObject } from "./object.ts";
+import { ATTACH_WINRT_AGGREGATE, WinRTObject } from "./object.ts";
 
 const IID_IUnknown = "{00000000-0000-0000-C000-000000000046}";
 const IID_IInspectable = "{AF86E2E0-B12D-4C6A-9C5A-D7AA65101E90}";
+const E_POINTER_HR = -2147467261; // 0x80004003
 const guidScratch = Buffer.allocUnsafe(16);
 const zero4 = Buffer.alloc(4);
 
@@ -66,15 +67,24 @@ export interface WinRTAggregate extends Disposable {
 interface ManagedWinRTAggregate extends WinRTAggregate {
   /** Drop the temporary creation reference once `createComposed()` has AddRef'd the outer object. */
   releaseInitialRef(): void;
+  /** Bind the owning JS `WinRTObject` wrapper so external COM refs promote a `WeakRef` to a strong ref while needed. */
+  bindWrapper(wrapper: object | null): void;
+  /** Retrieve the live JS wrapper instance (from strong pin or `WeakRef`), or `null` if collected. */
+  getWrapper<T extends object>(): T | null;
   /** Called by `WinRTObject.dispose()` right before releasing `this.raw`. */
   beginWrapperDispose(): void;
   /** Called by `WinRTObject.dispose()` right after releasing `this.raw` to synchronously finalize when unreferenced. */
   endWrapperDispose(): void;
 }
 
-// Keeps aggregated outer COM objects (and their override callbacks / subclass instances)
-// alive while external WinRT/COM holders retain references beyond the JS wrapper's own ref.
+// Keeps aggregated outer COM vtables / libffi closures alive as long as ANY COM
+// reference (`refCount > 0`) exists — including while an unreachable JS wrapper's
+// `COMPointer` awaits its `FinalizationRegistry` `Release()` callback.
 const liveAggregates = new Set<WinRTAggregate>();
+
+const wrapperFinalizer = new FinalizationRegistry<() => void>((onWrapperCollected) => {
+  onWrapperCollected();
+});
 
 /**
  * Create a generic COM-aggregating outer `IInspectable` for subclassing any
@@ -85,7 +95,10 @@ const liveAggregates = new Set<WinRTAggregate>();
  */
 export function createWinRTAggregate(options: WinRTAggregateOptions): WinRTAggregate {
   let refCount = 1;
-  let pinThreshold = 1;
+  let wrapperRefs = 0;
+  let weakWrapper: WeakRef<object> | null = null;
+  let pinnedWrapper: object | null = null;
+  let wrapperToken: object | null = null;
   let inWrapperDispose = false;
   let disposed = false;
   let innerUnknown: COMPointer<typeof IUnknownRaw> | null = null;
@@ -95,13 +108,32 @@ export function createWinRTAggregate(options: WinRTAggregateOptions): WinRTAggre
 
   const syncPin = (): void => {
     if (disposed) {
+      pinnedWrapper = null;
       liveAggregates.delete(aggregate);
       return;
     }
-    if (refCount > pinThreshold) {
+    if (refCount > 0) {
       liveAggregates.add(aggregate);
     } else {
       liveAggregates.delete(aggregate);
+    }
+    // Strongly retain the JS wrapper instance ONLY when native COM holders retain
+    // references beyond the JS wrapper's own active `COMPointer` (`refCount > effectiveWrapperRefs`).
+    // When `refCount <= effectiveWrapperRefs`, hold only `WeakRef` so unreferenced subclasses
+    // remain eligible for V8 GC (after which `COMPointer`'s finalizer drops `refCount` to 0).
+    const liveWrapper = weakWrapper?.deref() as { readonly raw?: { readonly released?: boolean } } | undefined;
+    const effectiveWrapperRefs = liveWrapper && liveWrapper.raw?.released !== true ? wrapperRefs : 0;
+    if (liveWrapper && refCount > effectiveWrapperRefs) {
+      pinnedWrapper = liveWrapper;
+    } else {
+      pinnedWrapper = null;
+    }
+  };
+
+  const unregisterWrapperToken = (): void => {
+    if (wrapperToken) {
+      wrapperFinalizer.unregister(wrapperToken);
+      wrapperToken = null;
     }
   };
 
@@ -137,7 +169,11 @@ export function createWinRTAggregate(options: WinRTAggregateOptions): WinRTAggre
     c_void_p,
   )((_self, riid, ppv) => {
     const outAddr = BigInt(ppv ?? 0n);
-    if (!riid || !outAddr) return E_NOINTERFACE;
+    if (!outAddr) return E_POINTER_HR;
+    if (!riid) {
+      writeOutPointer(outAddr, 0n);
+      return E_POINTER_HR;
+    }
     const iid = readGuidUpper(BigInt(riid));
 
     if (iid === IID_IUnknown || iid === IID_IInspectable) {
@@ -200,8 +236,9 @@ export function createWinRTAggregate(options: WinRTAggregateOptions): WinRTAggre
     c_void_p,
     c_void_p,
   )((_self, countPtr, iidsPtr) => {
-    if (countPtr) memmove(BigInt(countPtr), zero4, 4);
-    if (iidsPtr) writeOutPointer(BigInt(iidsPtr), 0n);
+    if (!countPtr || !iidsPtr) return E_POINTER_HR;
+    memmove(BigInt(countPtr), zero4, 4);
+    writeOutPointer(BigInt(iidsPtr), 0n);
     return S_OK;
   });
   const getNameCb = WINFUNCTYPE(
@@ -209,7 +246,8 @@ export function createWinRTAggregate(options: WinRTAggregateOptions): WinRTAggre
     c_void_p,
     c_void_p,
   )((_self, outPtr) => {
-    if (outPtr) writeOutPointer(BigInt(outPtr), createHString(options.className));
+    if (!outPtr) return E_POINTER_HR;
+    writeOutPointer(BigInt(outPtr), options.className ? createHString(options.className) : 0n);
     return S_OK;
   });
   const getTrustCb = WINFUNCTYPE(
@@ -217,7 +255,8 @@ export function createWinRTAggregate(options: WinRTAggregateOptions): WinRTAggre
     c_void_p,
     c_void_p,
   )((_self, outPtr) => {
-    if (outPtr) memmove(BigInt(outPtr), zero4, 4);
+    if (!outPtr) return E_POINTER_HR;
+    memmove(BigInt(outPtr), zero4, 4);
     return S_OK;
   });
 
@@ -237,7 +276,24 @@ export function createWinRTAggregate(options: WinRTAggregateOptions): WinRTAggre
         c_void_p,
         ...(m.argtypes as any[]),
       )((_self: unknown, ...args: unknown[]) => {
-        if (!fn) return S_OK;
+        if (!fn) {
+          if (!innerUnknown || innerUnknown.released) return S_OK;
+          let innerOv: COMPointer | null = null;
+          try {
+            const innerOut = new c_void_p(0n);
+            sync(innerUnknown).QI(spec.iface.iid._buffer, byref(innerOut));
+            const innerAddr = BigInt(innerOut.value ?? 0n);
+            if (!innerAddr) return S_OK;
+            innerOv = COMPointer.fromAddress(innerAddr, spec.iface);
+            const target = sync(innerOv) as unknown as Record<string, (...a: unknown[]) => unknown>;
+            const res = target[m.name](...args);
+            return typeof res === "number" ? res : S_OK;
+          } catch (err) {
+            return typeof (err as { hresult?: unknown })?.hresult === "number" ? (err as { hresult: number }).hresult : E_FAIL;
+          } finally {
+            if (innerOv && !innerOv.released) innerOv.Release();
+          }
+        }
         try {
           const res = fn(...args);
           return typeof res === "number" ? res : S_OK;
@@ -267,6 +323,9 @@ export function createWinRTAggregate(options: WinRTAggregateOptions): WinRTAggre
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
+    unregisterWrapperToken();
+    pinnedWrapper = null;
+    weakWrapper = null;
     liveAggregates.delete(aggregate);
     if (innerUnknown && !innerUnknown.released) {
       innerUnknown.Release();
@@ -293,12 +352,42 @@ export function createWinRTAggregate(options: WinRTAggregateOptions): WinRTAggre
     dispose,
     [Symbol.dispose]: dispose,
     releaseInitialRef(): void {
-      if (refCount > 1) refCount--;
+      if (refCount > 0) refCount--;
       syncPin();
+      if (refCount === 0 && !disposed) {
+        dispose();
+      }
+    },
+    bindWrapper(wrapper: object | null): void {
+      unregisterWrapperToken();
+      if (wrapper) {
+        weakWrapper = new WeakRef(wrapper);
+        wrapperRefs = 1;
+        const token = {};
+        wrapperToken = token;
+        wrapperFinalizer.register(
+          wrapper,
+          () => {
+            wrapperToken = null;
+            wrapperRefs = 0;
+            weakWrapper = null;
+            syncPin();
+          },
+          token,
+        );
+      } else {
+        weakWrapper = null;
+        wrapperRefs = 0;
+      }
+      syncPin();
+    },
+    getWrapper<T extends object>(): T | null {
+      return ((pinnedWrapper ?? weakWrapper?.deref()) as T | undefined) ?? null;
     },
     beginWrapperDispose(): void {
       inWrapperDispose = true;
-      pinThreshold = 0;
+      unregisterWrapperToken();
+      wrapperRefs = 0;
       syncPin();
     },
     endWrapperDispose(): void {
@@ -310,6 +399,7 @@ export function createWinRTAggregate(options: WinRTAggregateOptions): WinRTAggre
     },
   };
 
+  syncPin();
   return aggregate;
 }
 
@@ -352,7 +442,15 @@ export function prepareWinRTSubclass<T extends WinRTObject>(
   overrideBindings: readonly WinRTOverrideBinding[],
   options?: WinRTSubclassOptions,
 ): PreparedWinRTSubclass<T> {
-  const selfRef: { current: T | null } = { current: null };
+  let managed!: ManagedWinRTAggregate;
+  const selfRef: { current: T | null } = {
+    get current(): T | null {
+      return managed.getWrapper<T>();
+    },
+    set current(val: T | null) {
+      managed.bindWrapper(val);
+    },
+  };
   const derivedProto = derivedCtor.prototype as Record<string, unknown>;
   const baseProto = baseCtor.prototype as Record<string, unknown>;
   const overrides: WinRTOverrideSpec[] = [];
@@ -364,7 +462,7 @@ export function prepareWinRTSubclass<T extends WinRTObject>(
       if (typeof derivedProto[m.jsName] === "function" && derivedProto[m.jsName] !== baseProto[m.jsName]) {
         hasAny = true;
         impl[m.slot] = (...rawArgs: any[]) => {
-          const self = selfRef.current;
+          const self = managed.getWrapper<T>();
           if (!self) return S_OK;
           return m.invoke(self, ...rawArgs);
         };
@@ -380,6 +478,7 @@ export function prepareWinRTSubclass<T extends WinRTObject>(
     delegates: options?.delegates,
     onError: options?.onError,
   });
+  managed = aggregate as ManagedWinRTAggregate;
 
   let composed: { readonly instance: T | null; readonly inner: bigint };
   try {
@@ -388,12 +487,12 @@ export function prepareWinRTSubclass<T extends WinRTObject>(
     aggregate.dispose();
     throw err;
   }
+  aggregate.attachInner(composed.inner);
   if (!composed.instance) {
     aggregate.dispose();
     throw new Error(`createComposed(${className}) returned NULL`);
   }
-  aggregate.attachInner(composed.inner);
-  (aggregate as ManagedWinRTAggregate).releaseInitialRef();
+  managed.releaseInitialRef();
   return { pointer: composed.instance.raw, aggregate, selfRef };
 }
 
@@ -404,7 +503,7 @@ export interface ComposableWinRTClass<T extends WinRTObject> {
 export interface ComposedWinRTInstance<T extends WinRTObject> extends Disposable {
   /** The composed WinRT runtime class instance (e.g. `Application`). */
   readonly instance: T;
-  /** Underlying COM aggregator (disposed automatically by `dispose()`). */
+  /** Underlying COM aggregator (disposed automatically when all COM references are released). */
   readonly aggregate: WinRTAggregate;
   dispose(): void;
 }
@@ -427,10 +526,19 @@ export function composeWinRTClass<T extends WinRTObject>(
     readonly onError?: (error: unknown, methodName: string) => void;
   },
 ): ComposedWinRTInstance<T> {
-  let instance!: T;
+  let managed!: ManagedWinRTAggregate;
   const boundOverrides = options.overrides?.map((spec) => ({
     iface: spec.iface,
-    impl: Object.fromEntries(Object.entries(spec.impl).map(([name, fn]) => [name, (...args: unknown[]) => fn(instance, ...args)])),
+    impl: Object.fromEntries(
+      Object.entries(spec.impl).map(([name, fn]) => [
+        name,
+        (...args: unknown[]) => {
+          const self = managed.getWrapper<T>();
+          if (!self) return S_OK;
+          return fn(self, ...args);
+        },
+      ]),
+    ),
   }));
   const aggregate = createWinRTAggregate({
     className: options.className,
@@ -438,6 +546,8 @@ export function composeWinRTClass<T extends WinRTObject>(
     delegates: options.delegates,
     onError: options.onError,
   });
+  managed = aggregate as ManagedWinRTAggregate;
+
   let composed: { readonly instance: T | null; readonly inner: bigint };
   try {
     composed = TargetClass.createComposed(aggregate.outerAddress);
@@ -445,19 +555,21 @@ export function composeWinRTClass<T extends WinRTObject>(
     aggregate.dispose();
     throw err;
   }
+  aggregate.attachInner(composed.inner);
   if (!composed.instance) {
     aggregate.dispose();
     throw new Error(`createComposed(${options.className}) returned NULL`);
   }
-  instance = composed.instance;
-  aggregate.attachInner(composed.inner);
+  const instance = composed.instance;
+  instance[ATTACH_WINRT_AGGREGATE](aggregate);
+  managed.bindWrapper(instance);
+  managed.releaseInitialRef();
 
   let disposed = false;
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
     instance.dispose();
-    aggregate.dispose();
   };
   return { instance, aggregate, dispose, [Symbol.dispose]: dispose };
 }

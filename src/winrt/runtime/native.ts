@@ -198,6 +198,15 @@ export function deleteHString(handle: bigint | null): void {
   combase().WindowsDeleteString(handle);
 }
 
+/** Duplicate a WinRT `HSTRING` handle (`0n` is a no-op), returning a new owned `HSTRING` that must be freed with {@link deleteHString}. */
+export function duplicateHString(handle: bigint | null): bigint {
+  if (!handle || handle === 0n) return 0n;
+  roInitialize();
+  hstringOut.value = 0n;
+  checkHRESULT(combase().WindowsDuplicateString(handle, hstringOutRef), "WindowsDuplicateString");
+  return BigInt(hstringOut.value ?? 0n);
+}
+
 /** Run `fn` with a temporary `HSTRING` that is guaranteed to be freed on exit. */
 export function withHString<T>(text: string, fn: (handle: bigint) => T): T {
   const handle = createHString(text);

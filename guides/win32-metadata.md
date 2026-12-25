@@ -23,6 +23,9 @@ By default `defaultWin32WinMdPath()` searches in order:
 ## Exploring and generating Win32 bindings
 
 ```sh
+# Search across all 200+ Win32 namespaces for functions, structs, constants, or COM interfaces
+npx node-windows search LoadLibraryExW FreeLibrary --win32
+
 # List Win32 namespaces
 npx node-windows namespaces --win32 --filter Direct2D
 
@@ -64,7 +67,9 @@ const tsSource = generateWin32NamespaceModule(store, "Windows.Win32.UI.WindowsAn
 | Callbacks / Delegates                      | Typed `WINFUNCTYPE` / `CFUNCTYPE` callback factories (`WNDENUMPROC`, `WNDPROC`, `WINEVENTPROC`, ...) passed directly to P/Invoke functions via automatic `unwrapWin32Pointer()`                                                                                                                              |
 | Pointer parameters (`RECT*`, `GUID*`, ...) | Automatic `unwrapWin32Pointer()` — pass `Structure`, `Union`, `GUID`, or callback instances directly (`GetWindowRect(hwnd, rect)`, `EnumWindows(cb, 0n)`) as well as `Buffer`, `TypedArray`, `bigint`, or `null`                                                                                             |
 | `[SupportedArchitecture]`                  | Filtered to `x64`, `x86`, or `arm64` (defaults to `process.arch`; override with `--arch`)                                                                                                                                                                                                                    |
-| Structs, unions, bitfields & fixed arrays  | `ctypes.Structure` / `ctypes.Union` with `_pack_`, `[NativeBitfield]` bitfield tuples (`DCB.fBinary`, `DCB.fDtrControl`), nested unions (`INPUT`), `ExplicitLayout` offset-padded branches, and fixed arrays (`LOGFONTW.lfFaceName`)                                                                         |
+| Structs, unions, bitfields & GC pinning    | `ctypes.Structure` / `Win32Structure` (`_pack_`, `[NativeBitfield]` bitfields, nested unions, `ExplicitLayout`, fixed arrays) with automatic V8 GC lifetime pinning (`keptObjects`) when assigning JS `string`s (including embedded `\0` filters), `Buffer`s, `TypedArray`s, or `WINFUNCTYPE` callbacks to pointer fields |
+| `MAKEINTRESOURCE` & pseudo-handles         | `PWSTR`/`PCWSTR`/`PSTR`/`PCSTR` accept integer resource IDs (`LoadCursorW(null, IDC_ARROW)`) and `Buffer`s directly; handle parameters accept negative pseudo-handle constants (`DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4`, `HKEY_CURRENT_USER`, `INVALID_HANDLE_VALUE`) without manual unsigned casting              |
+| Dedicated STA worker thread                | `createStaExecutor()` creates a background `ctypes.Executor` OS thread pre-initialized with `CoInitializeEx(..., COINIT_APARTMENTTHREADED)` ready for `GetOpenFileNameW.callOn(sta, ofn)` / Shell / CryptUI calls without blocking the main UI loop                                                                         |
 | Win32 COM interfaces & servers             | High-level `comtypes.COMInterface` + `COMMETHOD` (`[out]`/`[retval]`, multi-out tuples, `propget`/`propput`, `BSTR`, `VARIANT`, `SAFEARRAY`, `REFGUID`, plain-object struct inputs, MSVC `sret` struct returns) plus `implementCOM()` / `implementWinRT()` helpers for implementing interfaces in TypeScript |
 | Win32 COM CoClasses                        | `comtypes.CoClass` descriptors (e.g. `CUIAutomation8`, `FileOpenDialog`, `ShellLink`) ready for `comtypes.CreateObject(CUIAutomation8, { interface: IUIAutomation })`                                                                                                                                        |
 | Constants, `PROPERTYKEY` & enums           | Frozen const objects + TS types for enums; `comtypes.GUID`, `Win32PropertyKey` (`{ fmtid, pid }` for all `PKEY_*` / `DEVPKEY_*`), `number`, `bigint`, and `string` constants                                                                                                                                 |

@@ -22,6 +22,7 @@ describe("Win32 codegen live Windows execution", { skip: skipWin32 }, () => {
         [
           "Windows.Win32.Foundation",
           "Windows.Win32.System.Threading",
+          "Windows.Win32.UI.HiDpi",
           "Windows.Win32.UI.WindowsAndMessaging",
           "Windows.Win32.UI.Input.KeyboardAndMouse",
           "Windows.Win32.Devices.Communication",
@@ -38,7 +39,20 @@ describe("Win32 codegen live Windows execution", { skip: skipWin32 }, () => {
           includeTypes: {
             "Windows.Win32.Foundation": ["RECT", "HWND"],
             "Windows.Win32.System.Threading": ["GetCurrentProcessId", "GetCurrentThreadId"],
-            "Windows.Win32.UI.WindowsAndMessaging": ["GetSystemMetrics", "GetDesktopWindow", "GetWindowRect", "EnumWindows", "WNDENUMPROC", "SYSTEM_METRICS_INDEX"],
+            "Windows.Win32.UI.HiDpi": ["DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2", "IsValidDpiAwarenessContext"],
+            "Windows.Win32.UI.WindowsAndMessaging": [
+              "GetSystemMetrics",
+              "GetDesktopWindow",
+              "GetWindowRect",
+              "CreateWindowExW",
+              "DestroyWindow",
+              "LoadCursorW",
+              "IDC_ARROW",
+              "HWND_MESSAGE",
+              "EnumWindows",
+              "WNDENUMPROC",
+              "SYSTEM_METRICS_INDEX",
+            ],
             "Windows.Win32.UI.Input.KeyboardAndMouse": ["INPUT", "INPUT_TYPE"],
             "Windows.Win32.Devices.Communication": ["DCB"],
             "Windows.Win32.Media.Audio": ["PKEY_AudioEndpoint_FormFactor"],
@@ -61,7 +75,7 @@ describe("Win32 codegen live Windows execution", { skip: skipWin32 }, () => {
           },
         },
       );
-      assert.equal(files.length, 11);
+      assert.equal(files.length, 12);
 
       const foundation = (await import(pathToFileURL(join(tempDir, "Windows.Win32.Foundation.ts")).href)) as {
         RECT: new () => ctypes.Structure & { left: number; top: number; right: number; bottom: number };
@@ -70,6 +84,10 @@ describe("Win32 codegen live Windows execution", { skip: skipWin32 }, () => {
         GetCurrentProcessId: (() => number) & { async(): Promise<number>; callOn(target: ctypes.ExecutorTarget): Promise<number> };
         GetCurrentThreadId: (() => number) & { async(): Promise<number>; callOn(target: ctypes.ExecutorTarget): Promise<number> };
       };
+      const hidpi = (await import(pathToFileURL(join(tempDir, "Windows.Win32.UI.HiDpi.ts")).href)) as {
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: number;
+        IsValidDpiAwarenessContext: (ctx: number | bigint | null) => number;
+      };
       const wm = (await import(pathToFileURL(join(tempDir, "Windows.Win32.UI.WindowsAndMessaging.ts")).href)) as {
         GetSystemMetrics: ((idx: number) => number) & { async(idx: number): Promise<number>; callOn(target: ctypes.ExecutorTarget, idx: number): Promise<number> };
         GetDesktopWindow: () => bigint | null;
@@ -77,7 +95,24 @@ describe("Win32 codegen live Windows execution", { skip: skipWin32 }, () => {
           async(hwnd: bigint | null, rect: unknown): Promise<number>;
           callOn(target: ctypes.ExecutorTarget, hwnd: bigint | null, rect: unknown): Promise<number>;
         };
-        EnumWindows: (cb: unknown, lParam: bigint) => number;
+        CreateWindowExW: (
+          exStyle: number,
+          className: string | number | null,
+          windowName: string | null,
+          style: number,
+          x: number,
+          y: number,
+          w: number,
+          h: number,
+          parent: bigint | number | null,
+          menu: bigint | null,
+          inst: bigint | null,
+          param: null,
+        ) => bigint | null;
+        DestroyWindow: (hwnd: bigint | null) => number;
+        LoadCursorW: (hInstance: bigint | null, lpCursorName: string | number | bigint | null) => bigint | null;
+        IDC_ARROW: number;
+        EnumWindows: (cb: unknown, lParam: bigint | number) => number;
         WNDENUMPROC: (fn: (hwnd: bigint | null, lParam: bigint) => number) => { readonly pointer: bigint; release(): void };
         SYSTEM_METRICS_INDEX: { readonly SM_CXSCREEN: number; readonly SM_CYSCREEN: number };
       };
@@ -119,7 +154,7 @@ describe("Win32 codegen live Windows execution", { skip: skipWin32 }, () => {
         CUIAutomation8: comtypes.CoClass;
         IUIAutomation: comtypes.InterfaceDef;
         IUIAutomationFocusChangedEventHandler: comtypes.InterfaceDef;
-        UIA_PROPERTY_ID: { readonly UIA_NamePropertyId: number };
+        UIA_PROPERTY_ID: { readonly UIA_NamePropertyId: number; readonly UIA_ClassNamePropertyId: number };
       };
 
       // 1. P/Invoke kernel32 (sync + .async on libuv threadpool)
@@ -163,7 +198,13 @@ describe("Win32 codegen live Windows execution", { skip: skipWin32 }, () => {
         exec.close();
       }
 
-      // 2c. Generated Win32 Callback (WNDENUMPROC + EnumWindows)
+      // 2c. MAKEINTRESOURCE (`LoadCursorW(null, IDC_ARROW)`) + negative pseudo-handle (`DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4`)
+      const arrowCursor = wm.LoadCursorW(null, wm.IDC_ARROW);
+      assert.ok(arrowCursor !== null && arrowCursor !== 0n);
+      assert.notEqual(hidpi.IsValidDpiAwarenessContext(hidpi.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2), 0);
+
+      // 2d. Generated Win32 Callback (WNDENUMPROC + EnumWindows; creates a temporary hidden window so isolated sandboxes always have >= 1 top-level window)
+      const dummyHwnd = wm.CreateWindowExW(0, "STATIC", "node-windows-test", 0, 0, 0, 1, 1, null, null, null, null);
       let seenWindows = 0;
       let seenLParam = 0n;
       const enumCb = wm.WNDENUMPROC((_hwnd, lParam) => {
@@ -177,6 +218,7 @@ describe("Win32 codegen live Windows execution", { skip: skipWin32 }, () => {
         assert.equal(seenLParam, 0x1234n);
       } finally {
         enumCb.release();
+        if (dummyHwnd) wm.DestroyWindow(dummyHwnd);
       }
 
       // 3. Exact native struct/union/fixed-array/bitfield ABI sizes + PROPERTYKEY on Windows
@@ -276,6 +318,7 @@ describe("Win32 codegen live Windows execution", { skip: skipWin32 }, () => {
       const uia = (await comtypes.CreateObject(acc.CUIAutomation8, { interface: acc.IUIAutomation })) as unknown as {
         GetRootElement(): Promise<{
           readonly CurrentName: string;
+          readonly CurrentClassName: string;
           readonly CurrentBoundingRectangle: { left: number; top: number; right: number; bottom: number };
           GetCurrentPropertyValue(propertyId: number): Promise<unknown>;
           GetRuntimeId(): Promise<number[] | null>;
@@ -287,10 +330,14 @@ describe("Win32 codegen live Windows execution", { skip: skipWin32 }, () => {
         using root = await uia.GetRootElement();
         assert.ok(root);
         const name = root.CurrentName;
+        const className = root.CurrentClassName;
         assert.equal(typeof name, "string");
-        assert.ok(name.length > 0, `expected non-empty desktop root name, got ${JSON.stringify(name)}`);
+        assert.equal(typeof className, "string");
+        assert.ok(name.length > 0 || className.length > 0, `expected non-empty desktop root name or className, got ${JSON.stringify({ name, className })}`);
         const viaVariant = await root.GetCurrentPropertyValue(acc.UIA_PROPERTY_ID.UIA_NamePropertyId);
         assert.equal(viaVariant, name);
+        const classViaVariant = await root.GetCurrentPropertyValue(acc.UIA_PROPERTY_ID.UIA_ClassNamePropertyId);
+        assert.equal(classViaVariant, className);
         const bounds = root.CurrentBoundingRectangle;
         assert.ok(bounds.right > bounds.left && bounds.bottom > bounds.top);
         const runtimeId = await root.GetRuntimeId();

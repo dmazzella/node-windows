@@ -30,9 +30,11 @@ export function parseOnly(onlyArgs: readonly string[] | undefined): Record<strin
   return includeTypes;
 }
 
+const SAFE_CLI_NAMESPACE_RE = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$/;
+
 export async function runWinRTCommand(command: string, targets: readonly string[], options: WinRTCliOptions, emitJavaScript: (directory: string, files: readonly string[], specifier: string) => Promise<string[]>, usage: string): Promise<number> {
   let winAppRuntime: (Disposable & { readonly packagePath: string }) | null = null;
-  const winmdPaths = options.winmd ? [...options.winmd] : defaultWinMdPaths();
+  const winmdPaths = options.winmd ? [...options.winmd, ...defaultWinMdPaths()] : defaultWinMdPaths();
   if (options.winapp) {
     winAppRuntime = bootstrapWindowsAppRuntime();
     if (winAppRuntime.packagePath) winmdPaths.push(winAppRuntime.packagePath);
@@ -76,10 +78,29 @@ export async function runWinRTCommand(command: string, targets: readonly string[
       return 0;
     }
 
+    if (command === "search") {
+      if (targets.length === 0) {
+        console.error(usage);
+        return 1;
+      }
+      for (const query of targets) {
+        const matches = store.search(query, { namespaceFilter: options.filter });
+        for (const m of matches) {
+          console.log(`${m.namespace.padEnd(42)} ${m.kind.padEnd(11)} ${m.name}${m.detail ? ` (${m.detail})` : ""}`);
+        }
+      }
+      return 0;
+    }
+
     if (command === "generate") {
       if (targets.length === 0) {
         console.error(usage);
         return 1;
+      }
+      for (const ns of targets) {
+        if (!SAFE_CLI_NAMESPACE_RE.test(ns)) {
+          throw new Error(`Invalid WinRT namespace identifier: ${JSON.stringify(ns)}`);
+        }
       }
       const includeTypes = parseOnly(options.only);
       const directory = resolve(options.out ?? ".");

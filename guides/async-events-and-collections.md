@@ -15,7 +15,7 @@ Every generated method returning a WinRT async interface resolves to a standard 
 
 When `completedHandlerIid` is provided (always emitted by the code generator), `@node-ctypes/windows` attaches a free-threaded `COMObject` implementing `[CompletedHandler, IAgileObject]` (with the Windows Free-Threaded Marshaler via `enableFreeThreadedMarshaler()`) via `put_Completed` — **zero polling**, keeping Node.js's event loop completely idle until WinRT signals completion. Handler classes are cached per `InterfaceDef` (`WeakMap`) so repeated async calls reuse a single native vtable and libffi closure set.
 
-Pass `{ signal }` (an `AbortSignal`) to cancel a pending operation cooperatively via `IAsyncInfo::Cancel()`. On `AsyncStatus.Error`, `GetResults()` runs first so WinRT originates `IRestrictedErrorInfo`, populating `COMError.details.restrictedDescription` automatically via `@node-ctypes/comtypes`. On settlement (success, cancellation, error or timeout), `IAsyncInfo::Close()` and `Release()` run automatically.
+Pass `{ signal, timeoutMs }` (`WinRTAsyncCallOptions`) directly as the trailing optional argument on any generated `*Async` method (e.g. `await dlg.showAsync({ signal })` or `await engine.recognizeAsync(bitmap, { timeoutMs: 5000 })`) to cancel a pending operation cooperatively via `IAsyncInfo::Cancel()` or enforce a deadline. By default (`timeoutMs` omitted or `<= 0`), async calls wait without an artificial timeout so modal UI dialogs (`ContentDialog`, `FileOpenPicker`, Windows Hello prompts) remain open until user interaction completes. On `AsyncStatus.Error`, `GetResults()` runs first so WinRT originates `IRestrictedErrorInfo`, populating `COMError.details.restrictedDescription` automatically via `@node-ctypes/comtypes`. On settlement (success, cancellation, error or timeout), `IAsyncInfo::Close()` and `Release()` run automatically.
 
 ## Events and WinRT delegates
 
@@ -32,15 +32,15 @@ using subscription = watcher.onReceived((_sender, args) => {
 
 - `sender` and `args` are automatically wrapped in their projected `WinRTObject` subclasses as borrowed references and released automatically after the callback returns (use `.as(Class)` to retain an owned reference beyond the callback).
 - Delegates are free-threaded (`IAgileObject`) and cached per IID so repeated subscriptions do not rebuild vtables.
-- `on<Event>()` releases its temporary initial COM pointer immediately after `add_<Event>` succeeds — the WinRT event source holds the COM reference and keeps the JS delegate alive automatically until either `subscription.remove()` / `using` unsubscribes or the native control/source is destroyed. You can attach events on a temporary `using` control wrapper without retaining either the wrapper or the subscription handle.
-- Methods taking a WinRT delegate parameter directly (such as `Application.start(callback)`) accept a plain JavaScript function directly, automatically wrapped via `createDelegateHandler`.
+- `on<Event>()` releases its temporary initial COM pointer immediately after `add_<Event>` succeeds — the WinRT event source holds the COM reference and keeps the JS delegate alive automatically until either `subscription.remove()` / `using` unsubscribes or the native control/source is destroyed. For fire-and-forget UI handlers on non-`IClosable` XAML elements (such as `Button.onClick`), you do not need to retain the temporary JS control wrapper once subscribed; if you later want to call `subscription.remove()` explicitly (or if the source implements `IClosable`, where `using` calls `Close()`), keep the source wrapper alive until unsubscribing.
+- Methods taking a WinRT delegate parameter directly (such as `Application.start(callback)`) accept a plain JavaScript function directly, automatically wrapped via `createWinRTDelegate` / `createDelegateHandler`.
 
 ## Collections, nullable values and byte arrays
 
 - **`IVectorView<T>` / `IIterable<T>`**: decoded eagerly into `T[]` via `readVectorView` / `readIterable`, releasing the COM view/iterator afterwards.
-- **`IVector<T>`**: wrapped in a mutable, `Disposable` `WinRTVector<T, TIn>` supporting `.size`, `.getAt(i)`, `.toArray()`, `for...of`, `.setAt(i, v)`, `.insertAt(i, v)`, `.append(v)`, `.removeAt(i)`, `.removeAtEnd()`, `.clear()` (for example `Application.resources.mergedDictionaries.append(xamlControlsResources)`).
-- **`IMapView<K, V>` / `IMap<K, V>`**: decoded into a JavaScript `Map<K, V>` via `readMapView` using the computed `IIterable<IKeyValuePair<K, V>>` PIID.
-- **`IReference<T>`**: unwrapped to `T | null` via `readReference`.
+- **`IVector<T>`**: wrapped in a mutable, `Disposable` `WinRTVector<T, TIn>` supporting `.size`, `.getAt(i)`, `.toArray()`, `for...of`, `.setAt(i, v)`, `.insertAt(i, v)`, `.append(v)`, `.removeAt(i)`, `.removeAtEnd()`, `.clear()`. Collection runtime classes implementing `IVector<T>` (such as WinUI 3 `UIElementCollection` on `StackPanel.children`) expose these methods directly on the class instance; `wrapVector()` also safely borrows `WinRTObject` / `COMPointer` / `MarshalledWinRTPointer` targets without double-releasing COM references.
+- **`IMapView<K, V>` / `IMap<K, V>`**: decoded into a JavaScript `Map<K, V>` via `readMapView`, and mutable `IMap<K, V>` runtime classes (such as `PropertySet` or `ResourceDictionary`) expose `.insert(k, v)`, `.lookup(k)`, `.hasKey(k)`, `.remove(k)`, `.clear()`, `.size`, `.toMap()`, and `.asMap()` (`WinRTMap`).
+- **`IReference<T>` & `Object` auto-boxing**: getters unwrap `IReference<T>` to `T | null`; generated setters and parameters for `Object` (`IInspectable*`) and `IReference<T>` (`Nullable<T>`) accept plain JS primitives (`string`, `boolean`, `number`, `Date`, `GUID`, enums, structs, `null`) directly (`btn.content = "Save"`, `toggle.isChecked = true`), boxing and releasing temporary `PropertyValue` / `IReference` wrappers automatically.
 - **Byte arrays**: `PassArray` / `FillArray` accept any `Uint8Array` / `Buffer`; `ReceiveArray` copies bytes out and frees WinRT's `CoTaskMemAlloc` buffer via `takeCoTaskMemBytes`.
 
 ## Boxing and unboxing (`PropertyValue`)
@@ -55,7 +55,7 @@ console.log(getPropertyType(boxed) === PropertyType.String); // true
 console.log(unboxValue(boxed)); // "Click me"
 ```
 
-`boxValue()` handles `string`, `boolean`, `number` (`Int32` / `Double`), `bigint` (`Int64` / `UInt64`), `Date` (`DateTime`), `GUID`, `WinRTObject` (`AddRef`), and `null`. Explicit typed helpers (`boxUInt8`, `boxInt16`, `boxUInt16`, `boxInt32`, `boxUInt32`, `boxInt64`, `boxUInt64`, `boxSingle`, `boxDouble`, `boxBoolean`, `boxString`, `boxGuid`, `boxDateTime`, `boxTimeSpan`, `boxPoint`, `boxSize`, `boxRect`) force an exact `PropertyType`. `unboxValue()` decodes any `IPropertyValue` back to JavaScript and returns non-`IPropertyValue` WinRT objects unchanged.
+`boxValue()` handles `string`, `boolean`, `number` (`Int32` / `Double`), `bigint` (`Int64` / `UInt64`), `Date` (`DateTime`), `GUID`, `WinRTObject` (`AddRef`), and `null`. Explicit typed helpers (`boxUInt8`, `boxInt16`, `boxUInt16`, `boxInt32`, `boxUInt32`, `boxInt64`, `boxUInt64`, `boxSingle`, `boxDouble`, `boxChar16`, `boxBoolean`, `boxString`, `boxGuid`, `boxDateTime`, `boxTimeSpan`, `boxPoint`, `boxSize`, `boxRect`, plus `boxCustomReference` for arbitrary `IReference<T>` enums/structs) force an exact `PropertyType`. `unboxValue()` decodes any `IPropertyValue` back to JavaScript and returns non-`IPropertyValue` WinRT objects unchanged.
 
 ## Disposal, weak references and `WinRTObject`
 

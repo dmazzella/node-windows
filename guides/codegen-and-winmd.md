@@ -24,7 +24,17 @@ const tsSource = generateNamespaceModule(store, "Windows.Media.Ocr");
 
 WinRT identifies parameterized generic interfaces and delegates (`IAsyncOperation<T>`, `IAsyncOperationCompletedHandler<T>`, `IVectorView<T>`, `TypedEventHandler<TSender, TArgs>`, `IIterable<IKeyValuePair<K, V>>`, ...) by computing a deterministic **UUIDv5 (SHA-1)** over the canonical WinRT signature string under Microsoft's fixed WinRT namespace UUID (`{11f47ad5-7b73-42c0-abae-878b1e16adee}`).
 
-`computePiid(signature)` (memoized) and convenience helpers (`asyncOperationPiid`, `asyncOperationCompletedHandlerPiid`, `vectorViewPiid`, `typedEventHandlerPiid`, `eventHandlerPiid`, `mapIterablePiid`, ...) implement this specification identically to `windows-rs` and `PyWinRT`.
+`computePiid(signature)` (memoized) and convenience helpers (`asyncOperationPiid`, `asyncOperationCompletedHandlerPiid`, `vectorPiid`, `vectorViewPiid`, `referencePiid`, `mapPiid`, `mapViewPiid`, `typedEventHandlerPiid`, `eventHandlerPiid`, `iterablePiid`, `mapIterablePiid`, ...) implement this specification identically to `windows-rs` and `PyWinRT`.
+
+## Searching symbols across `.winmd` metadata
+
+Use `npx node-windows search <symbol...>` (or `store.search(query)` programmatically) to locate classes, interfaces, methods, enums, or Win32 functions/constants without knowing their namespace up front:
+
+```sh
+npx node-windows search OcrEngine
+npx node-windows search ContentDialog --winapp
+npx node-windows search LoadLibraryExW FreeLibrary --win32
+```
 
 ## Tree-shaking large namespaces
 
@@ -42,16 +52,17 @@ npx node-windows generate Microsoft.UI.Xaml Microsoft.UI.Xaml.Controls \
 
 | WinRT construct                                       | Generated TypeScript                                                                                                                                                                               |
 | ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `enum`                                                | Frozen const object + union type (`export const Foo = Object.freeze(...); export type Foo = ...`)                                                                                                  |
-| `struct`                                              | `node-ctypes` `Structure` subclass + `FooFields` plain-object interface                                                                                                                            |
-| `interface`                                           | `COMInterface` declaration extending `IInspectable` with exact WinRT ABI `STDMETHOD`s                                                                                                              |
-| `runtimeclass`                                        | `WinRTObject` subclass with `new MyClass()` / `create()`, static factories, static/instance getters/setters/methods, inherited base-class interfaces, and typed `on<Event>((sender, args) => ...)` |
+| `enum`                                                | Tree-shakeable (`/* @__PURE__ */`) frozen const object + union type                                                                                                                                |
+| `struct`                                              | `WinRTStruct` (`node-ctypes` `Structure` subclass with `keptObjects`-backed `HSTRING` lifetime pinning) + `FooFields` plain-object interface                                                        |
+| `interface`                                           | Tree-shakeable (`/* @__PURE__ */`) `COMInterface` declaration extending `IInspectable` with exact WinRT ABI `STDMETHOD`s                                                                           |
+| `runtimeclass`                                        | Intra-namespace TS class hierarchy (`class Button extends ContentControl extends Control`) with `new MyClass()` / `create()`, static factories, getters/setters/methods, and `on<Event>(...)`      |
 | `[Composable(IFactory, Public)]`                      | Direct ES6 subclassing (`class MyApp extends Application { override onLaunched() { ... } }`), `new MyClass()`, plus static `create(...)` and `createComposed(outer, ...)`                          |
-| `IAsyncAction` / `IAsyncOperation<T>` / `*Progress`   | `Promise<void>` / `Promise<T>` via free-threaded `CompletedHandler`                                                                                                                                |
-| `IReference<T>`                                       | `T \| null`                                                                                                                                                                                        |
-| `IVectorView<T>` / `IIterable<T>`                     | `T[]`                                                                                                                                                                                              |
-| `IVector<T>`                                          | Mutable `WinRTVector<T, TIn> \| null`                                                                                                                                                              |
-| `IMapView<K, V>` / `IMap<K, V>`                       | `Map<K, V>`                                                                                                                                                                                        |
+| `IAsyncAction` / `IAsyncOperation<T>` / `*Progress`   | `Promise<void>` / `Promise<T>` via free-threaded `CompletedHandler`, with optional trailing `options?: WinRTAsyncCallOptions` (`{ timeoutMs, signal }`)                                            |
+| `Object` (`IInspectable*`)                            | Getter returns `WinRTObject \| null`; setter/parameters accept `WinRTBoxableInput` (auto-boxes `string`, `boolean`, `number`, `Date`, `GUID`)                                                      |
+| `IReference<T>`                                       | Getter returns `T \| null`; setter/parameters auto-box `T \| null` (primitives, `DateTime`, `TimeSpan`, custom enums & structs)                                                                    |
+| `IVectorView<T>` / `IIterable<T>`                     | `T[]` on properties/methods; `.size`, `.getAt(i)`, `.toArray()`, `for...of` directly on collection runtime classes                                                                                 |
+| `IVector<T>`                                          | Mutable `WinRTVector<T, TIn> \| null` (and `.append()`, `.clear()`, `.size`, `.getAt()`, `for...of`, `.asVector()` directly on `UIElementCollection` / collection classes)                         |
+| `IMapView<K, V>` / `IMap<K, V>`                       | `Map<K, V>` on properties/methods; `.insert()`, `.lookup()`, `.hasKey()`, `.remove()`, `.clear()`, `.toMap()`, `.asMap()` directly on `PropertySet` / `ResourceDictionary`                         |
 | `byte[]` (`PassArray` / `FillArray` / `ReceiveArray`) | `Uint8Array` input / `Buffer` output (with automatic `CoTaskMemFree`)                                                                                                                              |
 | Polymorphic interface / base-class arguments          | Automatic `queryWinRTArgPointer` (`QueryInterface` when IIDs differ, fast-pathed when equal)                                                                                                       |
 | Casting (`as` / `tryAs`)                              | `element.as(Button)` / `element.tryAs(Button)` (zero-throw `tryQueryInterface`)                                                                                                                    |

@@ -38,6 +38,7 @@ describe("Generated WinRT projections live on Windows", { skip: process.platform
       const systemNamespaces = [
         "Windows.Data.Json",
         "Windows.Foundation",
+        "Windows.Foundation.Collections",
         "Windows.Globalization",
         "Windows.Graphics.Capture",
         "Windows.Graphics.Imaging",
@@ -47,13 +48,32 @@ describe("Generated WinRT projections live on Windows", { skip: process.platform
         "Windows.Storage.Streams",
       ];
       const winUiNamespaces = appRuntime?.packagePath
-        ? ["Microsoft.UI", "Microsoft.UI.Content", "Microsoft.UI.Dispatching", "Microsoft.UI.Windowing", "Microsoft.UI.Xaml", "Microsoft.UI.Xaml.Hosting", "Microsoft.UI.Xaml.Markup", "Microsoft.UI.Xaml.Media.Imaging"]
+        ? [
+            "Microsoft.UI",
+            "Microsoft.UI.Content",
+            "Microsoft.UI.Dispatching",
+            "Microsoft.UI.Windowing",
+            "Microsoft.UI.Xaml",
+            "Microsoft.UI.Xaml.Controls",
+            "Microsoft.UI.Xaml.Controls.Primitives",
+            "Microsoft.UI.Xaml.Hosting",
+            "Microsoft.UI.Xaml.Markup",
+            "Microsoft.UI.Xaml.Media.Imaging",
+          ]
         : [];
       const store = new WinMdStore(winmdPaths);
-      writeNamespaceModules(store, [...systemNamespaces, ...winUiNamespaces], outDir);
+      writeNamespaceModules(store, [...systemNamespaces, ...winUiNamespaces], outDir, {
+        includeTypes: appRuntime?.packagePath
+          ? {
+              "Microsoft.UI.Xaml.Controls": ["StackPanel", "Button", "TextBlock", "UIElementCollection"],
+              "Microsoft.UI.Xaml.Controls.Primitives": ["ToggleButton"],
+            }
+          : undefined,
+      });
 
       const glob = await import(pathToFileURL(join(outDir, "Windows.Globalization.ts")).href);
       const foundation = await import(pathToFileURL(join(outDir, "Windows.Foundation.ts")).href);
+      const collections = await import(pathToFileURL(join(outDir, "Windows.Foundation.Collections.ts")).href);
       const jsonMod = await import(pathToFileURL(join(outDir, "Windows.Data.Json.ts")).href);
       const imaging = await import(pathToFileURL(join(outDir, "Windows.Graphics.Imaging.ts")).href);
       const ocrMod = await import(pathToFileURL(join(outDir, "Windows.Media.Ocr.ts")).href);
@@ -105,14 +125,29 @@ describe("Generated WinRT projections live on Windows", { skip: process.platform
       assert.ok(query);
       assert.equal(query.getFirstValueByName("foo"), "bar");
       assert.equal(query.getFirstValueByName("lang"), "it");
+      // Generated IVectorView<IWwwFormUrlDecoderEntry> collection methods directly on WwwFormUrlDecoder
+      assert.equal(query.size, 2);
+      const entries = [...query];
+      assert.equal(entries.length, 2);
+      for (const e of entries) e?.dispose();
+
+      // Generated IMap<string, Object> collection methods + auto-boxing directly on PropertySet
+      using liveProps = new collections.PropertySet();
+      liveProps.insert("greeting", "Ciao WinRT");
+      liveProps.insert("answer", 42);
+      assert.equal(liveProps.size, 2);
+      assert.equal(liveProps.hasKey("greeting"), true);
+      const propsSnapshot: Map<string, any> = liveProps.toMap();
+      assert.equal(propsSnapshot.size, 2);
+      for (const v of propsSnapshot.values()) v?.dispose();
 
       using parsedJson = jsonMod.JsonObject.parse('{"name":"node-windows","version":1}');
       assert.ok(parsedJson);
       assert.equal(parsedJson.getNamedString("name"), "node-windows");
       assert.equal(parsedJson.getNamedNumber("version"), 1);
 
-      // 2. Windows.Security.Credentials.UI.UserConsentVerifier (event-driven IAsyncOperation<Enum>)
-      const availability = await helloMod.UserConsentVerifier.checkAvailabilityAsync();
+      // 2. Windows.Security.Credentials.UI.UserConsentVerifier (event-driven IAsyncOperation<Enum> + trailing options?)
+      const availability = await helloMod.UserConsentVerifier.checkAvailabilityAsync({ timeoutMs: 10000 });
       assert.equal(typeof availability, "number");
       assert.ok(Object.values(helloMod.UserConsentVerifierAvailability).includes(availability));
 
@@ -129,8 +164,18 @@ describe("Generated WinRT projections live on Windows", { skip: process.platform
         const dispatching = await import(pathToFileURL(join(outDir, "Microsoft.UI.Dispatching.ts")).href);
         const windowing = await import(pathToFileURL(join(outDir, "Microsoft.UI.Windowing.ts")).href);
         const xamlHosting = await import(pathToFileURL(join(outDir, "Microsoft.UI.Xaml.Hosting.ts")).href);
+        const xamlMod = await import(pathToFileURL(join(outDir, "Microsoft.UI.Xaml.ts")).href);
+        const xamlControls = await import(pathToFileURL(join(outDir, "Microsoft.UI.Xaml.Controls.ts")).href);
+        const xamlPrimitives = await import(pathToFileURL(join(outDir, "Microsoft.UI.Xaml.Controls.Primitives.ts")).href);
         const xamlMarkup = await import(pathToFileURL(join(outDir, "Microsoft.UI.Xaml.Markup.ts")).href);
         const xamlImaging = await import(pathToFileURL(join(outDir, "Microsoft.UI.Xaml.Media.Imaging.ts")).href);
+
+        // Verify TS/JS runtime inheritance (`Button extends ContentControl extends Control` & `StackPanel extends Panel`)
+        assert.ok(xamlControls.Button.prototype instanceof xamlControls.ContentControl);
+        assert.ok(xamlControls.ContentControl.prototype instanceof xamlControls.Control);
+        assert.ok(xamlControls.StackPanel.prototype instanceof xamlControls.Panel);
+        assert.ok(xamlMod.FrameworkElement.prototype instanceof xamlMod.UIElement);
+        assert.ok(xamlMod.UIElement.prototype instanceof xamlMod.DependencyObject);
 
         using dispatcher = dispatching.DispatcherQueueController.createOnCurrentThread();
         assert.ok(dispatcher);
@@ -155,6 +200,24 @@ describe("Generated WinRT projections live on Windows", { skip: process.platform
           `<Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Background="White" Width="480" Height="180">` + `<TextBlock Text="Hello WinRT Codegen" Foreground="Black" FontSize="28" Margin="24,40,0,0"/>` + `</Grid>`,
         );
         assert.ok(uiRoot);
+
+        // Verify live WinUI 3 UIElementCollection.append() (`IVector<UIElement>`), Object auto-boxing (`btn.content = "..."`), and IReference<bool> auto-boxing (`toggle.isChecked = true | null`)
+        using panel = new xamlControls.StackPanel();
+        using btn = new xamlControls.Button();
+        btn.content = "AutoBoxed"; // Object auto-boxing without manual PropertyValue.createString!
+        using toggle = new xamlPrimitives.ToggleButton();
+        toggle.isChecked = true; // IReference<bool> auto-boxing!
+        assert.equal(toggle.isChecked, true);
+        toggle.isChecked = null; // Indeterminate Nullable<bool>
+        assert.equal(toggle.isChecked, null);
+        using panelChildren = panel.children;
+        assert.ok(panelChildren);
+        panelChildren.append(btn);
+        panelChildren.append(toggle);
+        assert.equal(panelChildren.size, 2);
+        panelChildren.clear();
+        assert.equal(panelChildren.size, 0);
+
         xamlSource.content = uiRoot;
         appWindow.show();
 
