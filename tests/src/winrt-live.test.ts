@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -8,12 +9,14 @@ import {
   defaultWinMdPaths,
   enablePerMonitorDpiAwareness,
   getWindowDpiScale,
+  IInspectable,
   registerActivationDll,
   RO_INIT_SINGLETHREADED,
   roInitialize,
   startWin32MessageLoop,
   unregisterActivationDll,
   WinMdStore,
+  WinRTObject,
   writeNamespaceModules,
 } from "../../dist/index.js";
 
@@ -65,7 +68,9 @@ describe("Generated WinRT projections live on Windows", { skip: process.platform
       writeNamespaceModules(store, [...systemNamespaces, ...winUiNamespaces], outDir, {
         includeTypes: appRuntime?.packagePath
           ? {
-              "Microsoft.UI.Xaml.Controls": ["StackPanel", "Button", "TextBlock", "UIElementCollection"],
+              // Note: `UIElementCollection`, `Panel`, `ContentControl`, `Control` are omitted intentionally
+              // to verify 0.3.0 smart transitive `--only` + cross-namespace inheritance!
+              "Microsoft.UI.Xaml.Controls": ["StackPanel", "Button", "TextBlock"],
               "Microsoft.UI.Xaml.Controls.Primitives": ["ToggleButton"],
             }
           : undefined,
@@ -121,6 +126,10 @@ describe("Generated WinRT projections live on Windows", { skip: process.platform
       using uri = foundation.Uri.createUri("https://example.com:8443/path?foo=bar&lang=it");
       assert.equal(uri.host, "example.com");
       assert.equal(uri.port, 8443);
+      // 0.3.0: Raw `WinRTObject.fromAddress` `instanceof` via `[Symbol.hasInstance]` QueryInterface probe
+      using rawUriObj = WinRTObject.fromAddress(uri.address, IInspectable, true);
+      assert.equal(rawUriObj instanceof foundation.Uri, true);
+      assert.equal(rawUriObj instanceof glob.Language, false);
       using query = uri.queryParsed;
       assert.ok(query);
       assert.equal(query.getFirstValueByName("foo"), "bar");
@@ -170,12 +179,30 @@ describe("Generated WinRT projections live on Windows", { skip: process.platform
         const xamlMarkup = await import(pathToFileURL(join(outDir, "Microsoft.UI.Xaml.Markup.ts")).href);
         const xamlImaging = await import(pathToFileURL(join(outDir, "Microsoft.UI.Xaml.Media.Imaging.ts")).href);
 
-        // Verify TS/JS runtime inheritance (`Button extends ContentControl extends Control` & `StackPanel extends Panel`)
-        assert.ok(xamlControls.Button.prototype instanceof xamlControls.ContentControl);
+        // Verify intra- AND cross-namespace TS/JS runtime inheritance (`Button -> ButtonBase -> ContentControl -> Control -> FrameworkElement -> UIElement -> DependencyObject`)
+        assert.ok(xamlControls.Button.prototype instanceof xamlPrimitives.ButtonBase);
+        assert.ok(xamlPrimitives.ButtonBase.prototype instanceof xamlControls.ContentControl);
         assert.ok(xamlControls.ContentControl.prototype instanceof xamlControls.Control);
+        assert.ok(xamlControls.Control.prototype instanceof xamlMod.FrameworkElement);
         assert.ok(xamlControls.StackPanel.prototype instanceof xamlControls.Panel);
+        assert.ok(xamlControls.Panel.prototype instanceof xamlMod.FrameworkElement);
         assert.ok(xamlMod.FrameworkElement.prototype instanceof xamlMod.UIElement);
         assert.ok(xamlMod.UIElement.prototype instanceof xamlMod.DependencyObject);
+
+        // Fresh subprocess importing `Microsoft.UI.Xaml.ts` FIRST (reverse circular ESM evaluation order) to verify zero TDZ!
+        const xamlFirstScript = [
+          `import assert from "node:assert/strict";`,
+          `import * as xaml from ${JSON.stringify(pathToFileURL(join(outDir, "Microsoft.UI.Xaml.ts")).href)};`,
+          `import * as controls from ${JSON.stringify(pathToFileURL(join(outDir, "Microsoft.UI.Xaml.Controls.ts")).href)};`,
+          `import * as prims from ${JSON.stringify(pathToFileURL(join(outDir, "Microsoft.UI.Xaml.Controls.Primitives.ts")).href)};`,
+          `assert.equal(controls.Button.prototype instanceof prims.ButtonBase, true);`,
+          `assert.equal(prims.ButtonBase.prototype instanceof controls.ContentControl, true);`,
+          `assert.equal(controls.Control.prototype instanceof xaml.FrameworkElement, true);`,
+          `console.log("XAML_FIRST_TDZ_FREE_OK");`,
+        ].join("\n");
+        const tdzCheck = spawnSync(process.execPath, ["--input-type=module", "-e", xamlFirstScript], { encoding: "utf8" });
+        assert.equal(tdzCheck.status, 0, tdzCheck.stderr);
+        assert.match(tdzCheck.stdout, /XAML_FIRST_TDZ_FREE_OK/);
 
         using dispatcher = dispatching.DispatcherQueueController.createOnCurrentThread();
         assert.ok(dispatcher);
@@ -204,6 +231,59 @@ describe("Generated WinRT projections live on Windows", { skip: process.platform
         // Verify live WinUI 3 UIElementCollection.append() (`IVector<UIElement>`), Object auto-boxing (`btn.content = "..."`), and IReference<bool> auto-boxing (`toggle.isChecked = true | null`)
         using panel = new xamlControls.StackPanel();
         using btn = new xamlControls.Button();
+        assert.equal(btn instanceof xamlPrimitives.ButtonBase, true);
+        assert.equal(btn instanceof xamlControls.ContentControl, true);
+        assert.equal(btn instanceof xamlControls.Control, true);
+        assert.equal(btn instanceof xamlMod.FrameworkElement, true);
+        assert.equal(btn instanceof xamlMod.UIElement, true);
+        assert.equal(btn instanceof xamlMod.DependencyObject, true);
+        assert.equal(btn instanceof WinRTObject, true);
+
+        // Finding #4 regression: polymorphic projected base-class wrapper (`UIElement`) `instanceof` derived `Button` vs `StackPanel`
+        using btnAsUiElement = xamlMod.UIElement.fromAddress(btn.address, xamlMod.UIElement.defaultInterface, true);
+        assert.equal(btnAsUiElement instanceof xamlControls.Button, true);
+        assert.equal(btnAsUiElement instanceof xamlPrimitives.ButtonBase, true);
+        assert.equal(btnAsUiElement instanceof xamlControls.StackPanel, false);
+
+        // Finding #8 regression: subclassing a sealed WinUI 3 class (`TextBlock`) throws `TypeError`
+        assert.throws(() => new (class extends (xamlControls.TextBlock as any) {})(), TypeError);
+
+        // 0.3.0: Protected `[Composable]` `Panel` throws on direct `new Panel()`, while ES6 subclassing + non-void `measureOverride` + `super.measureOverride` works live!
+        assert.throws(() => new xamlControls.Panel(), TypeError);
+        const PanelBase = xamlControls.Panel as {
+          new (): WinRTObject & {
+            measureOverride(availableSize: { Width: number; Height: number }): { Width: number; Height: number };
+            measure(availableSize: { Width: number; Height: number }): void;
+            readonly desiredSize: { Width: number; Height: number };
+          };
+        };
+        class CustomMeasurePanel extends PanelBase {
+          measuredCalls = 0;
+          override measureOverride(availableSize: { Width: number; Height: number }) {
+            this.measuredCalls++;
+            const baseSize = super.measureOverride(availableSize);
+            return {
+              Width: Math.max(baseSize.Width, 177),
+              Height: Math.max(baseSize.Height, 63),
+            };
+          }
+        }
+        using customPanel = new CustomMeasurePanel();
+        assert.equal(customPanel instanceof xamlControls.Panel, true);
+        assert.equal(customPanel instanceof xamlMod.FrameworkElement, true);
+        customPanel.measure({ Width: 300, Height: 200 });
+        assert.ok(customPanel.measuredCalls >= 1, "expected WinUI 3 XAML layout to invoke CustomMeasurePanel.measureOverride");
+        assert.equal(customPanel.desiredSize.Width, 177);
+        assert.equal(customPanel.desiredSize.Height, 63);
+        // Finding #3 live WinUI 3 regression: `asWeak().resolve()` on composed ES6 subclass resolves to the same native COM identity
+        using weakPanel = customPanel.asWeak();
+        using resolvedPanel = weakPanel.resolve();
+        assert.ok(resolvedPanel);
+        assert.equal(resolvedPanel.raw.isSameObject(customPanel.raw), true);
+        assert.equal(resolvedPanel instanceof xamlControls.Panel, true);
+        assert.equal(customPanel instanceof CustomMeasurePanel, true);
+        assert.equal(resolvedPanel instanceof CustomMeasurePanel, false, "R2-2: resolved Panel wrapper must not report instanceof user ES6 subclass");
+        assert.equal(panel instanceof CustomMeasurePanel, false, "R2-2: StackPanel must not report instanceof user ES6 Panel subclass");
         btn.content = "AutoBoxed"; // Object auto-boxing without manual PropertyValue.createString!
         using toggle = new xamlPrimitives.ToggleButton();
         toggle.isChecked = true; // IReference<bool> auto-boxing!

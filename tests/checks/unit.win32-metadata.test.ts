@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
+import { pathToFileURL } from "node:url";
 import { crc32, deflateRawSync } from "node:zlib";
+import ts from "typescript";
 import { defaultWin32WinMdPath, fetchWin32Metadata, generateWin32NamespaceModule, Win32MdStore, writeWin32NamespaceModules } from "../../dist/index.js";
 import { extractFileFromZip } from "../../dist/win32/fetch.js";
 
@@ -114,8 +116,8 @@ describe("Win32MdStore (Windows.Win32.winmd metadata reader & codegen)", { skip:
     assert.match(code, /export const GetWindowRect:/);
     assert.match(code, /async\(.*\): Promise<number>;/);
     assert.match(code, /callOn\(target: win32\$\.ctypes\.ExecutorTarget.*\): Promise<number>;/);
-    assert.match(code, /export const WNDENUMPROC = \/\* @__PURE__ \*\/ win32\$\.ctypes\.WINFUNCTYPE\(/);
-    assert.match(code, /export const SYSTEM_METRICS_INDEX = \/\* @__PURE__ \*\/ Object\.freeze\(/);
+    assert.match(code, /export const WNDENUMPROC:.*win32\$\.ctypes\.WINFUNCTYPE\(/);
+    assert.match(code, /export const SYSTEM_METRICS_INDEX:.*Object\.freeze\(/);
     // Transitive dependency Windows.Win32.Foundation.RECT should be inlined automatically
     assert.match(code, /class RECT extends win32\$\.ctypes\.Structure/);
     // Shared Win32 runtime helpers should be referenced instead of duplicated per file
@@ -136,13 +138,16 @@ describe("Win32MdStore (Windows.Win32.winmd metadata reader & codegen)", { skip:
     });
     assert.match(audioCode, /export const PKEY_AudioEndpoint_FormFactor: win32\$\.Win32PropertyKey = \/\* @__PURE__ \*\/ Object\.freeze\(/);
 
-    // High-level COM generation (COMMETHOD, propget, BSTR, VARIANT, CoClass)
+    // High-level COM generation (COMMETHOD, propget, BSTR, VARIANT, CoClass, and [HIGH-2] transitive `[Out]` COM interfaces)
     const accCode = generateWin32NamespaceModule(store, "Windows.Win32.UI.Accessibility", {
       includeTypes: {
-        "Windows.Win32.UI.Accessibility": ["CUIAutomation8", "IUIAutomation", "IUIAutomationElement"],
+        "Windows.Win32.UI.Accessibility": ["CUIAutomation8", "IUIAutomation"],
       },
     });
     assert.match(accCode, /export const CUIAutomation8: win32\$\.comtypes\.CoClass/);
+    assert.match(accCode, /export const IUIAutomationElement:/, "[HIGH-2]: [Out] IUIAutomationElement must be retained automatically from IUIAutomation");
+    assert.match(accCode, /export const IUIAutomationCondition:/);
+    assert.match(accCode, /export const IUIAutomationElementArray:/);
     assert.match(accCode, /readonly CurrentName: string;/);
     assert.match(accCode, /win32\$\.comtypes\.COMMETHOD\(\["propget"\], win32\$\.comtypes\.HRESULT, "CurrentName"/);
     assert.match(accCode, /win32\$\.comtypes\.VARIANT/);
@@ -201,9 +206,136 @@ describe("Win32MdStore (Windows.Win32.winmd metadata reader & codegen)", { skip:
     const comNsCode = generateWin32NamespaceModule(store, "Windows.Win32.System.Com", {
       includeTypes: { "Windows.Win32.System.Com": ["IUnknown", "IDispatch", "IStream"] },
     });
-    assert.match(comNsCode, /export const IUnknown = win32\$\.comtypes\.IUnknown;/);
-    assert.match(comNsCode, /export const IDispatch = win32\$\.comtypes\.IDispatch;/);
+    assert.match(comNsCode, /export const IUnknown:.*= win32\$\.comtypes\.IUnknown;/);
+    assert.match(comNsCode, /export const IDispatch:.*= win32\$\.comtypes\.IDispatch;/);
     assert.doesNotMatch(comNsCode, /const win32\$\.comtypes\./);
+
+    // 0.3.0: Cross-namespace sibling type deduplication (`RECT` & `HWND` promoted to `Windows.Win32.Foundation` instead of duplicated inline)
+    const dedupDir = mkdtempSync(join(tmpdir(), "node-win32-dedup-"));
+    try {
+      writeWin32NamespaceModules(store, ["Windows.Win32.Foundation", "Windows.Win32.UI.WindowsAndMessaging"], dedupDir, {
+        includeTypes: {
+          "Windows.Win32.Foundation": ["CloseHandle"],
+          "Windows.Win32.UI.WindowsAndMessaging": ["GetWindowRect"],
+        },
+      });
+      const fndOut = readFileSync(join(dedupDir, "Windows.Win32.Foundation.ts"), "utf8");
+      const wmOut = readFileSync(join(dedupDir, "Windows.Win32.UI.WindowsAndMessaging.ts"), "utf8");
+      assert.match(fndOut, /export class RECT\b/);
+      assert.match(fndOut, /export type HWND\b/);
+      assert.doesNotMatch(wmOut, /class RECT\b/);
+      assert.match(wmOut, /ns_Windows_Win32_Foundation\$\.RECT/);
+
+      // `ts.transpileDeclaration` (`isolatedDeclarations: true`) emits Win32 `.d.ts` with 0 diagnostics
+      for (const sampleWin32 of [code, commCode, audioCode, accCode, comNsCode, fndOut, wmOut]) {
+        const decl = ts.transpileDeclaration(sampleWin32, {
+          fileName: "Win32Sample.ts",
+          compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.NodeNext, strict: true, isolatedDeclarations: true },
+        });
+        const errs = (decl.diagnostics ?? []).filter((d) => d.category === ts.DiagnosticCategory.Error);
+        assert.equal(errs.length, 0, `expected 0 Win32 isolatedDeclarations diagnostics, got: ${errs.map((e) => e.messageText).join("; ")}`);
+      }
+
+      // 0.3.0 Cold-Eye Regressions:
+      // - `OpenGL.glBindTexture(target, texture)` collision-free `callOn(target$: ExecutorTarget, target: number, texture: number)`
+      // - `DirectShow.IVPConfig` GUID-less base vtable interface (`IVPBaseConfig` emitted with `register: false` preserving 13 base slots)
+      // - `MediaFoundation.ID3D12VideoDecoder` unloaded external `TypeRef` base skipped cleanly without undeclared `ID3D12Pageable`
+      // - `tsc --strict --noUnusedLocals --noUnusedParameters` 0 errors across edge-case namespaces (`XmlLite`, `BiometricFramework`, `HtmlHelp`, `OpenGL`, `DirectShow`, `MediaFoundation`)
+      const win32Import = pathToFileURL(resolve(import.meta.dirname, "../../dist/win32/index.js")).href;
+      const win32Dts = resolve(import.meta.dirname, "../../dist/win32/index.d.ts");
+      const strictDir = mkdtempSync(join(tmpdir(), "node-win32-strict-"));
+      try {
+        writeFileSync(join(strictDir, "package.json"), JSON.stringify({ type: "module" }), "utf8");
+        const strictFiles = writeWin32NamespaceModules(
+          store,
+          [
+            "Windows.Win32.Foundation",
+            "Windows.Win32.Graphics.OpenGL",
+            "Windows.Win32.Media.DirectShow",
+            "Windows.Win32.Media.MediaFoundation",
+            "Windows.Win32.Data.Xml.XmlLite",
+            "Windows.Win32.Devices.BiometricFramework",
+            "Windows.Win32.Data.HtmlHelp",
+            "Windows.Win32.Security.Cryptography.UI",
+            "Windows.Win32.Media.Audio.XAudio2",
+            "Windows.Win32.System.Mmc",
+          ],
+          strictDir,
+          {
+            includeTypes: {
+              "Windows.Win32.Foundation": ["CloseHandle"],
+              "Windows.Win32.Graphics.OpenGL": ["glBindTexture"],
+              "Windows.Win32.Media.DirectShow": ["IVPConfig"],
+              "Windows.Win32.Media.MediaFoundation": ["ID3D12VideoDecoder", "MFStartup"],
+              "Windows.Win32.Data.Xml.XmlLite": ["CreateXmlReader"],
+              "Windows.Win32.Devices.BiometricFramework": ["WinBioOpenSession"],
+              "Windows.Win32.Data.HtmlHelp": ["HtmlHelpW"],
+              "Windows.Win32.Security.Cryptography.UI": ["CryptUIDlgViewCertificateW", "CRYPTUI_VIEWCERTIFICATE_STRUCTW"],
+              "Windows.Win32.Media.Audio.XAudio2": ["IXAudio2", "IXAudio2MasteringVoice", "IXAudio2EngineCallback"],
+            },
+          },
+        );
+        const glOut = readFileSync(join(strictDir, "Windows.Win32.Graphics.OpenGL.ts"), "utf8");
+        assert.match(glOut, /callOn\(target\$: win32\$\.ctypes\.ExecutorTarget, target: number, texture: number\)/);
+
+        const dsOut = readFileSync(join(strictDir, "Windows.Win32.Media.DirectShow.ts"), "utf8");
+        assert.match(dsOut, /const IVPBaseConfig:[\s\S]*?register: false/);
+        assert.match(dsOut, /export const IVPConfig:[\s\S]*?extends: IVPBaseConfig/);
+
+        const mfOut = readFileSync(join(strictDir, "Windows.Win32.Media.MediaFoundation.ts"), "utf8");
+        assert.doesNotMatch(mfOut, /ID3D12Pageable/);
+
+        // R2-1: Non-`IUnknown` pure C++ virtual classes (`IXAudio2MasteringVoice`, `IXAudio2EngineCallback`) must NOT be emitted as COM interfaces or wrapped in `COMPointer`!
+        const xaOut = readFileSync(join(strictDir, "Windows.Win32.Media.Audio.XAudio2.ts"), "utf8");
+        assert.doesNotMatch(xaOut, /const IXAudio2MasteringVoice\b/);
+        assert.doesNotMatch(xaOut, /const IXAudio2EngineCallback\b/);
+        assert.match(xaOut, /CreateMasteringVoice\([^)]*\): Promise<bigint \| null>/);
+        assert.match(xaOut, /RegisterForCallbacks\(pCallback: Buffer \| ArrayBufferView \| bigint \| null\)/);
+
+        // R2-3: `Mmc.Node.GetParent(Node$)` must not shadow `typeof Node` in return type (`TS2344`)
+        const mmcOut = readFileSync(join(strictDir, "Windows.Win32.System.Mmc.ts"), "utf8");
+        assert.match(mmcOut, /GetParent\(Node\$:/);
+
+        const prog = ts.createProgram(strictFiles, {
+          target: ts.ScriptTarget.ES2022,
+          module: ts.ModuleKind.NodeNext,
+          moduleResolution: ts.ModuleResolutionKind.NodeNext,
+          lib: ["lib.es2022.d.ts", "lib.esnext.disposable.d.ts"],
+          types: [],
+          paths: {
+            "@node-ctypes/windows/win32": [win32Dts],
+          },
+          allowImportingTsExtensions: true,
+          noEmit: true,
+          strict: true,
+          noUnusedLocals: true,
+          noUnusedParameters: true,
+          verbatimModuleSyntax: true,
+          skipLibCheck: true,
+        });
+        const diags = ts.getPreEmitDiagnostics(prog).filter((d) => d.category === ts.DiagnosticCategory.Error);
+        assert.equal(
+          diags.length,
+          0,
+          `expected 0 --noUnusedLocals errors on Win32 edge-case modules, got: ${diags.map((d) => `${d.file?.fileName}: ${ts.flattenDiagnosticMessageText(d.messageText, " ")}`).join("; ")}`,
+        );
+
+        // Execute DirectShow module at runtime to verify vtable slot count on `IVPConfig` (3 IUnknown + 13 IVPBaseConfig + 2 IVPConfig = 18)
+        writeWin32NamespaceModules(store, ["Windows.Win32.Foundation", "Windows.Win32.Media.DirectShow"], strictDir, {
+          importFrom: win32Import,
+          includeTypes: {
+            "Windows.Win32.Foundation": ["CloseHandle"],
+            "Windows.Win32.Media.DirectShow": ["IVPConfig"],
+          },
+        });
+        const dsMod = await import(pathToFileURL(join(strictDir, "Windows.Win32.Media.DirectShow.ts")).href);
+        assert.equal(dsMod.IVPConfig.allMethods.length, 3 + 13 + 2, "IVPConfig must preserve all 13 IVPBaseConfig base vtable slots");
+      } finally {
+        rmSync(strictDir, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(dedupDir, { recursive: true, force: true });
+    }
 
     const d2dSibs = new Set(["Windows.Win32.Graphics.Direct2D", "Windows.Win32.Graphics.Direct2D.Common"]);
     const d2dSinkCode = generateWin32NamespaceModule(store, "Windows.Win32.Graphics.Direct2D", {

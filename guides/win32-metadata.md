@@ -16,9 +16,10 @@ npx node-windows fetch-win32
 
 By default `defaultWin32WinMdPath()` searches in order:
 
-1. `WIN32_METADATA_PATH` environment variable
-2. Local cache (`%LOCALAPPDATA%\node-windows\win32metadata\<version>\Windows.Win32.winmd`)
-3. NuGet global package cache (`~/.nuget/packages/microsoft.windows.sdk.win32metadata/<version>/Windows.Win32.winmd`)
+1. `WIN32_METADATA_PATH` or `NODE_WINDOWS_WIN32_WINMD` environment variable
+2. Workspace-local `.cache/winmd/<version>/Windows.Win32.winmd`
+3. Local cache (`%LOCALAPPDATA%\node-windows\win32metadata\<version>\Windows.Win32.winmd`)
+4. NuGet global package cache (`~/.nuget/packages/microsoft.windows.sdk.win32metadata/<version>/Windows.Win32.winmd`)
 
 ## Exploring and generating Win32 bindings
 
@@ -43,7 +44,7 @@ npx node-windows generate \
   --out src/win32
 ```
 
-Generated Win32 modules import from `@node-ctypes/windows/win32` (never loading `combase.dll` or the WinRT runtime) and share a single process-wide DLL cache via `loadWin32Dll()`.
+Generated Win32 modules import from `@node-ctypes/windows/win32` (never loading `combase.dll` or the WinRT runtime), share a single process-wide DLL cache via `loadWin32Dll()`, and automatically deduplicate shared cross-namespace types (such as `RECT` and `HWND` in `Windows.Win32.Foundation`) across sibling modules instead of inlining duplicate definitions (`transitiveSignatures: true` by default). You can also auto-discover all `Windows.Win32.*` imports from your source tree with `npx node-windows generate --scan src`.
 
 ## Programmatic API
 

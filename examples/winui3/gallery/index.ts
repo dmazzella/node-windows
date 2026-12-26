@@ -1,9 +1,9 @@
 /**
  * WinUI 3 Controls Gallery — single-file TypeScript example using generated
- * `@node-ctypes/windows` projections directly (`./winrt/*.ts`) + `MainWindow.xaml`.
+ * `@node-ctypes/windows` projections directly (`./generated/*.ts`) + `MainWindow.xaml`.
  *
  * Generate projections once via CLI:
- *   npm run examples:gen -- winui3/gallery
+ *   npx node-windows generate --scan examples/winui3/gallery --winapp
  *
  * Run interactively:
  *   node examples/winui3/gallery/index.ts
@@ -13,7 +13,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { EXTERNAL_BUFFERS } from "node-ctypes";
 import { bootstrapWindowsAppRuntime, enablePerMonitorDpiAwareness, getWindowDpiScale, RO_INIT_SINGLETHREADED, roInitialize } from "@node-ctypes/windows";
-import type { WinRTObject } from "@node-ctypes/windows";
+import type { comtypes, WinRTObject } from "@node-ctypes/windows";
+import type { AppWindow } from "./generated/Microsoft.UI.Windowing.ts";
 import { Application, Visibility, Window } from "./generated/Microsoft.UI.Xaml.ts";
 import { MicaBackdrop } from "./generated/Microsoft.UI.Xaml.Media.ts";
 import { IXamlMetadataProvider, XamlReader } from "./generated/Microsoft.UI.Xaml.Markup.ts";
@@ -80,7 +81,7 @@ class GalleryApp extends Application {
     using backdrop = new MicaBackdrop();
     window.systemBackdrop = backdrop;
 
-    using appWindow = window.appWindow!;
+    using appWindow: AppWindow = window.appWindow!;
     const dpiScale = getWindowDpiScale(appWindow.id.Value);
     appWindow.resize({ Width: Math.round(1040 * dpiScale), Height: Math.round(740 * dpiScale) });
 
@@ -89,11 +90,14 @@ class GalleryApp extends Application {
     const nav = rawRoot.as(NavigationView);
     window.content = nav;
 
-    const find = <T extends WinRTObject>(name: string, Cls: { new (ptr: any): T; readonly defaultInterface: any }): T => {
+    type ProjectedClass<T extends WinRTObject> = (new (ptr: comtypes.COMPointer) => T) & {
+      readonly defaultInterface: comtypes.InterfaceDef<any>;
+    };
+    const find = <T extends WinRTObject>(name: string, Cls: ProjectedClass<T>): T => {
       using raw = nav.findName(name)!;
       return raw.as(Cls);
     };
-    const wire = <T extends WinRTObject>(name: string, Cls: { new (ptr: any): T; readonly defaultInterface: any }, fn: (ctrl: T) => void): void => {
+    const wire = <T extends WinRTObject>(name: string, Cls: ProjectedClass<T>, fn: (ctrl: T) => void): void => {
       using ctrl = find(name, Cls);
       fn(ctrl);
     };

@@ -13,6 +13,12 @@ export interface GenerateWin32Options {
    * (structs, nested unions, enums, typedefs, base COM interfaces) are included automatically.
    */
   readonly includeTypes?: Readonly<Record<string, readonly string[]>>;
+  /**
+   * When `includeTypes` is used across multiple `siblingNamespaces`, automatically promote
+   * shared cross-namespace structs, enums, typedefs, and base COM interfaces into their
+   * home sibling module's exports instead of duplicating them inline (default `true`).
+   */
+  readonly transitiveSignatures?: boolean;
 }
 
 const JS_RESERVED = new Set([
@@ -149,6 +155,7 @@ interface Win32GenContext {
   readonly emittedTypeNames: Map<string, string>; // fullName -> local TS identifier
   readonly exportedFullNames: Set<string>;
   readonly siblingImports: Map<string, string>; // ns -> alias
+  readonly siblingValueImports: Set<string>;
   readonly neededEnums: Map<string, Win32EnumDef>;
   readonly neededTypedefs: Map<string, Win32TypedefDef>;
   readonly neededStructs: Map<string, Win32StructDef>;
@@ -168,7 +175,109 @@ function isPointerUnderlying(ref: Win32TypeRef): boolean {
   return ref.kind === "ptr" || ref.kind === "fnPtr" || (ref.kind === "primitive" && (ref.name === "IntPtr" || ref.name === "UIntPtr"));
 }
 
-function resolveTypeIdent(ctx: Win32GenContext, fullName: string): string {
+function hasResolvableComBaseChain(store: Win32MdStore, def: Win32ComInterfaceDef): boolean {
+  if (BUILTIN_COM_INTERFACES[def.fullName]) return true;
+  let base = def.base;
+  const seen = new Set<string>([def.fullName]);
+  while (base) {
+    if (BUILTIN_COM_INTERFACES[base]) return true;
+    if (seen.has(base)) return false;
+    seen.add(base);
+    const baseDef = store.getType(base);
+    if (!baseDef || baseDef.kind !== "interface") return false;
+    base = baseDef.base;
+  }
+  return false;
+}
+
+/**
+ * Returns `true` when `def` is a non-COM pure C++ virtual class whose inheritance
+ * chain terminates at `base === null` without deriving from `IUnknown` (e.g.
+ * `IXAudio2Voice`, `ID3DInclude`, `ID3D11ShaderReflection*`), as opposed to a true
+ * `IUnknown`-derived COM interface (or an external-`TypeRef` COM interface such as
+ * `ID3D12Video*` -> `ID3D12Pageable`).
+ */
+function isNonComCppInterface(store: Win32MdStore, def: Win32ComInterfaceDef): boolean {
+  if (BUILTIN_COM_INTERFACES[def.fullName]) return false;
+  let base = def.base;
+  const seen = new Set<string>([def.fullName]);
+  while (base) {
+    if (BUILTIN_COM_INTERFACES[base]) return false;
+    if (seen.has(base)) return false;
+    seen.add(base);
+    const baseDef = store.getType(base);
+    if (!baseDef || baseDef.kind !== "interface") return false;
+    base = baseDef.base;
+  }
+  return true;
+}
+
+function naturalAlignOf(ctx: Win32GenContext, ref: Win32TypeRef, seen = new Set<string>()): number {
+  const ptrSize = ctx.store.arch === "x86" ? 4 : 8;
+  switch (ref.kind) {
+    case "void":
+      return 1;
+    case "primitive":
+      switch (ref.name) {
+        case "Boolean":
+        case "Int8":
+        case "UInt8":
+          return 1;
+        case "Int16":
+        case "UInt16":
+        case "Char":
+          return 2;
+        case "Int32":
+        case "UInt32":
+        case "Single":
+        case "Guid":
+          return 4;
+        case "Int64":
+        case "UInt64":
+        case "Double":
+          return 8;
+        case "IntPtr":
+        case "UIntPtr":
+          return ptrSize;
+        default:
+          return ptrSize;
+      }
+    case "ptr":
+    case "fnPtr":
+      return ptrSize;
+    case "fixedArray":
+      return naturalAlignOf(ctx, ref.element, seen);
+    case "named": {
+      if (ref.fullName === "Windows.Win32.Foundation.HRESULT") return 4;
+      if (BUILTIN_COM_INTERFACES[ref.fullName]) return ptrSize;
+      const def = ctx.store.getType(ref.fullName);
+      if (!def) return ptrSize;
+      switch (def.kind) {
+        case "enum":
+          return naturalAlignOf(ctx, { kind: "primitive", name: def.underlying }, seen);
+        case "delegate":
+        case "interface":
+        case "coclass":
+          return ptrSize;
+        case "typedef":
+          if (def.stringKind !== null || isPointerUnderlying(def.underlying)) return ptrSize;
+          if (def.isBool || def.isHresult) return 4;
+          return naturalAlignOf(ctx, def.underlying, seen);
+        case "struct": {
+          if (seen.has(def.fullName)) return 1;
+          seen.add(def.fullName);
+          let maxA = 1;
+          for (const f of def.fields) {
+            maxA = Math.max(maxA, naturalAlignOf(ctx, f.type, seen));
+          }
+          return def.packingSize > 0 ? Math.min(def.packingSize, maxA) : maxA;
+        }
+      }
+    }
+  }
+}
+
+function resolveTypeIdent(ctx: Win32GenContext, fullName: string, asRuntimeValue = false): string {
   const builtin = BUILTIN_COM_INTERFACES[fullName];
   if (builtin) return builtin;
 
@@ -185,6 +294,7 @@ function resolveTypeIdent(ctx: Win32GenContext, fullName: string): string {
         alias = aliasForNamespace(ns);
         ctx.siblingImports.set(ns, alias);
       }
+      if (asRuntimeValue) ctx.siblingValueImports.add(ns);
       return `${alias}.${shortIdent}`;
     }
   }
@@ -202,13 +312,31 @@ function resolveTypeIdent(ctx: Win32GenContext, fullName: string): string {
   return ident;
 }
 
-function collectTypeRef(ctx: Win32GenContext, ref: Win32TypeRef, visited: Set<string>, byPointer = false, forCom = false): void {
+function collectTypeRef(ctx: Win32GenContext, ref: Win32TypeRef, visited: Set<string>, byPointer = false, forCom = false, ptrDepth = 0, isComOut = false): void {
   switch (ref.kind) {
-    case "ptr":
-      collectTypeRef(ctx, ref.inner, visited, true, forCom);
+    case "ptr": {
+      // Pointers beyond single-indirection (e.g. `OVERLAPPED**`) never reference the pointee type in emitted signatures.
+      if (ptrDepth >= 1 || ref.inner.kind !== "named") return;
+      const innerDef = ctx.store.getType(ref.inner.fullName);
+      if (!innerDef) return;
+      // Single-indirection pointers reference the pointee type in emitted TS only when pointing to a `struct`
+      // (or to an `enum` / `typedef` / same-plan COM `interface` on an `[Out]` COM method parameter unwrapped by `classifyComParam`).
+      if (
+        innerDef.kind === "struct" ||
+        (isComOut &&
+          (innerDef.kind === "enum" ||
+            innerDef.kind === "typedef" ||
+            (innerDef.kind === "interface" &&
+              !BUILTIN_COM_INTERFACES[innerDef.fullName] &&
+              hasResolvableComBaseChain(ctx.store, innerDef) &&
+              (namespaceOf(innerDef.fullName) === ctx.targetNamespace || ctx.siblingNamespaces.has(namespaceOf(innerDef.fullName))))))
+      ) {
+        collectTypeRef(ctx, ref.inner, visited, true, forCom, ptrDepth + 1, isComOut);
+      }
       return;
+    }
     case "fixedArray":
-      collectTypeRef(ctx, ref.element, visited, false, forCom);
+      collectTypeRef(ctx, ref.element, visited, false, forCom, 0, false);
       return;
     case "named": {
       if (BUILTIN_COM_INTERFACES[ref.fullName]) return;
@@ -216,18 +344,21 @@ function collectTypeRef(ctx: Win32GenContext, ref: Win32TypeRef, visited: Set<st
       if (forCom && COM_SPECIAL_TYPES.has(ref.fullName)) return;
       const def = ctx.store.getType(ref.fullName);
       if (!def) return;
-      // If exported by a sibling module, just record the import rather than inlining.
+      if (def.kind === "typedef" && (def.stringKind !== null || def.isBool || def.isHresult) && !ctx.exportedFullNames.has(def.fullName)) {
+        return;
+      }
+      // If exported by a sibling module, skip local inlining; `resolveTypeIdent` will record the sibling import only if actually referenced.
       const ns = namespaceOf(ref.fullName);
       if (ns !== ctx.targetNamespace && ctx.siblingNamespaces.has(ns) && !ref.fullName.includes("+")) {
         const shortIdent = localIdentForFullName(ref.fullName);
         const allowed = ctx.siblingExports.get(ns);
         if (!allowed || allowed.has(shortIdent)) {
-          resolveTypeIdent(ctx, ref.fullName);
           return;
         }
       }
-      // Avoid pulling massive transitive graphs of unrequested COM interfaces via parameter references.
-      if ((byPointer || forCom) && def.kind === "interface" && !ctx.exportedFullNames.has(ref.fullName)) {
+      // Avoid pulling massive transitive graphs of unrequested COM interfaces via `[In]` parameter references,
+      // while retaining `[Out]` COM interfaces (`isComOut`) returned by requested COM factories/methods.
+      if ((byPointer || forCom) && !isComOut && def.kind === "interface" && !ctx.exportedFullNames.has(ref.fullName)) {
         return;
       }
       collectTypeDef(ctx, def, visited);
@@ -239,6 +370,7 @@ function collectTypeRef(ctx: Win32GenContext, ref: Win32TypeRef, visited: Set<st
 }
 
 function collectTypeDef(ctx: Win32GenContext, def: Win32EnumDef | Win32TypedefDef | Win32StructDef | Win32ComInterfaceDef | Win32CoClassDef | Win32DelegateDef, visited: Set<string>): void {
+  if (def.kind === "interface" && !hasResolvableComBaseChain(ctx.store, def)) return;
   if (visited.has(def.fullName)) return;
   visited.add(def.fullName);
   const ident = resolveTypeIdent(ctx, def.fullName);
@@ -250,11 +382,13 @@ function collectTypeDef(ctx: Win32GenContext, def: Win32EnumDef | Win32TypedefDe
       return;
     case "typedef":
       ctx.neededTypedefs.set(def.fullName, def);
-      collectTypeRef(ctx, def.underlying, visited, false, false);
+      if (def.stringKind === null && !def.isBool && !def.isHresult && !isPointerUnderlying(def.underlying)) {
+        collectTypeRef(ctx, def.underlying, visited, false, false);
+      }
       return;
     case "delegate":
       ctx.neededDelegates.set(def.fullName, def);
-      collectTypeRef(ctx, def.returnType, visited, false, true);
+      if (def.returnType.kind !== "ptr") collectTypeRef(ctx, def.returnType, visited, false, true);
       for (const p of def.params) collectTypeRef(ctx, p.type, visited, false, true);
       return;
     case "coclass":
@@ -263,7 +397,9 @@ function collectTypeDef(ctx: Win32GenContext, def: Win32EnumDef | Win32TypedefDe
     case "struct":
       ctx.neededStructs.set(def.fullName, def);
       for (const nested of def.nestedStructs) collectTypeDef(ctx, nested, visited);
-      for (const f of def.fields) collectTypeRef(ctx, f.type, visited, false, false);
+      for (const f of def.fields) {
+        collectTypeRef(ctx, f.type, visited, false, false);
+      }
       return;
     case "interface":
       ctx.neededInterfaces.set(def.fullName, def);
@@ -272,8 +408,11 @@ function collectTypeDef(ctx: Win32GenContext, def: Win32EnumDef | Win32TypedefDe
         if (baseDef?.kind === "interface") collectTypeDef(ctx, baseDef, visited);
       }
       for (const m of def.methods) {
-        collectTypeRef(ctx, m.returnType, visited, false, true);
-        for (const p of m.params) collectTypeRef(ctx, p.type, visited, false, true);
+        if (m.returnType.kind !== "ptr") collectTypeRef(ctx, m.returnType, visited, false, true);
+        for (const p of m.params) {
+          if (p.isBuffer || (p.isOut && p.type.kind !== "ptr")) continue;
+          collectTypeRef(ctx, p.type, visited, false, true, 0, p.isOut);
+        }
       }
       return;
   }
@@ -314,7 +453,7 @@ function ffiTypeFor(ctx: Win32GenContext, ref: Win32TypeRef, position: "field" |
           if (isPointerUnderlying(def.underlying)) return "win32$.ctypes.c_void_p";
           return ffiTypeFor(ctx, def.underlying, position);
         case "struct":
-          return resolveTypeIdent(ctx, def.fullName);
+          return resolveTypeIdent(ctx, def.fullName, true);
       }
     }
   }
@@ -386,7 +525,6 @@ function tsTypeFor(ctx: Win32GenContext, ref: Win32TypeRef, position: "param" | 
         case "coclass":
           return { ts: "bigint | null" };
         case "typedef": {
-          const ident = resolveTypeIdent(ctx, def.fullName);
           if (def.stringKind === "utf16") {
             return position === "param" ? { ts: "win32$.Win32StringArg", unwrapKind: "wstr" } : { ts: "bigint | null" };
           }
@@ -394,6 +532,7 @@ function tsTypeFor(ctx: Win32GenContext, ref: Win32TypeRef, position: "param" | 
             return position === "param" ? { ts: "win32$.Win32StringArg", unwrapKind: "astr" } : { ts: "bigint | null" };
           }
           if (def.isBool || def.isHresult) return { ts: "number" };
+          const ident = resolveTypeIdent(ctx, def.fullName);
           if (isPointerUnderlying(def.underlying)) {
             return { ts: position === "param" ? `${ident} | bigint | number | null` : `${ident} | null` };
           }
@@ -464,7 +603,7 @@ function emitStructDef(ctx: Win32GenContext, def: Win32StructDef, ident: string,
   if (def.fields.length === 0) {
     lines.push(`${kw}interface ${ident}Fields {}`);
     lines.push(`${kw}class ${ident} extends win32$.ctypes.Structure {`);
-    lines.push(`  static _fields_ = [["_dummy", win32$.ctypes.c_uint8]] as const;`);
+    lines.push(`  static _fields_: ReadonlyArray<win32$.ctypes.FieldEntry> = [["_dummy", win32$.ctypes.c_uint8]];`);
     lines.push(`}`);
     return lines;
   }
@@ -499,10 +638,10 @@ function emitStructDef(ctx: Win32GenContext, def: Win32StructDef, ident: string,
       }
       if (off > 0) {
         branchClasses.push(
-          `class ${bName} extends ${bBase} { static _pack_ = 1;${ptrStatic} static _fields_: ReadonlyArray<win32$.ctypes.FieldEntry> = [["_pad$", win32$.ctypes.array(win32$.ctypes.c_uint8, ${off})], [${JSON.stringify(fName)}, ${cType}]]; }`,
+          `class ${bName} extends ${bBase} { static _pack_: number = 1;${ptrStatic} static _fields_: ReadonlyArray<win32$.ctypes.FieldEntry> = [["_pad$", win32$.ctypes.array(win32$.ctypes.c_uint8, ${off})], [${JSON.stringify(fName)}, ${cType}]]; }`,
         );
       } else {
-        branchClasses.push(`class ${bName} extends ${bBase} { static _pack_ = 1;${ptrStatic} static _fields_: ReadonlyArray<win32$.ctypes.FieldEntry> = [[${JSON.stringify(fName)}, ${cType}]]; }`);
+        branchClasses.push(`class ${bName} extends ${bBase} { static _pack_: number = 1;${ptrStatic} static _fields_: ReadonlyArray<win32$.ctypes.FieldEntry> = [[${JSON.stringify(fName)}, ${cType}]]; }`);
       }
     });
     for (const bc of branchClasses) lines.push(bc);
@@ -527,12 +666,21 @@ function emitStructDef(ctx: Win32GenContext, def: Win32StructDef, ident: string,
     }
     const accessorSet = new Set(accessorEntries.map((e) => e[0]));
     const outerBase = ptrEntries.length > 0 ? `win32$.Win32Union<${ident}Fields>` : "win32$.ctypes.Union";
+    const maxFieldAlign = Math.max(1, ...def.fields.map((f) => naturalAlignOf(ctx, f.type)));
+    const outerAlign = def.packingSize > 0 ? Math.min(def.packingSize, maxFieldAlign) : maxFieldAlign;
+    const unionFieldEntries = branchNames.map((b, i) => `[${JSON.stringify(`_b${i}$`)}, ${b}]`);
+    if (def.classSize > 0) {
+      unionFieldEntries.push(`["_size$", win32$.ctypes.array(win32$.ctypes.c_uint8, ${def.classSize})]`);
+    }
     lines.push(`${kw}class ${ident} extends ${outerBase} {`);
+    if (outerAlign > 1) {
+      lines.push(`  static _align_: number = ${outerAlign};`);
+    }
     if (ptrEntries.length > 0) {
       lines.push(`  static _ptrFields_: Readonly<Record<string, win32$.Win32PtrFieldKind>> = { ${ptrEntries.map(([n, k]) => `${JSON.stringify(n)}: ${JSON.stringify(k)}`).join(", ")} };`);
     }
     lines.push(`  static _anonymous_: readonly string[] = [${branchNames.map((_, i) => JSON.stringify(`_b${i}$`)).join(", ")}];`);
-    lines.push(`  static _fields_: ReadonlyArray<win32$.ctypes.FieldEntry> = [${branchNames.map((b, i) => `[${JSON.stringify(`_b${i}$`)}, ${b}]`).join(", ")}];`);
+    lines.push(`  static _fields_: ReadonlyArray<win32$.ctypes.FieldEntry> = [${unionFieldEntries.join(", ")}];`);
     const seenProp = new Set<string>();
     for (const f of def.fields) {
       const fName = safeIdent(f.name);
@@ -657,7 +805,7 @@ function emitStructDef(ctx: Win32GenContext, def: Win32StructDef, ident: string,
   }
   lines.push(`${kw}class ${ident} extends ${baseClass} {`);
   if (def.packingSize > 0) {
-    lines.push(`  static _pack_ = ${def.packingSize};`);
+    lines.push(`  static _pack_: number = ${def.packingSize};`);
   }
   if (ptrFields.length > 0) {
     lines.push(`  static _ptrFields_: Readonly<Record<string, win32$.Win32PtrFieldKind>> = { ${ptrFields.map((f) => `${JSON.stringify(f.jsName)}: ${JSON.stringify(f.ptrKind)}`).join(", ")} };`);
@@ -679,20 +827,27 @@ function emitStructDef(ctx: Win32GenContext, def: Win32StructDef, ident: string,
 }
 
 function emitEnumDef(def: Win32EnumDef, ident: string, exported: boolean): string[] {
-  const kw = exported ? "export " : "";
   const isBig = def.underlying === "Int64" || def.underlying === "UInt64";
-  const lines: string[] = [];
-  lines.push(`${kw}const ${ident} = /* @__PURE__ */ Object.freeze({`);
+  if (!exported) {
+    return [`type ${ident} = ${isBig ? "bigint" : "number"};`];
+  }
   const seen = new Set<string>();
+  const entries: Array<{ readonly mName: string; readonly literal: string }> = [];
   for (const m of def.members) {
     const mName = safeIdent(m.name);
     if (seen.has(mName)) continue;
     seen.add(mName);
     const literal = typeof m.value === "bigint" ? `${m.value}n` : isBig ? `${m.value}n` : String(m.value);
-    lines.push(`  ${mName}: ${literal},`);
+    entries.push({ mName, literal });
+  }
+  const typeAnnot = `: { ${entries.map((e) => `readonly ${e.mName}: ${e.literal}`).join("; ")} }`;
+  const lines: string[] = [];
+  lines.push(`export const ${ident}${typeAnnot} = /* @__PURE__ */ Object.freeze({`);
+  for (const e of entries) {
+    lines.push(`  ${e.mName}: ${e.literal},`);
   }
   lines.push(`} as const);`);
-  lines.push(`${kw}type ${ident} = ${isBig ? "bigint" : "number"};`);
+  lines.push(`export type ${ident} = ${isBig ? "bigint" : "number"};`);
   return lines;
 }
 
@@ -734,12 +889,12 @@ function resolveComInterfaceBinding(ctx: Win32GenContext, fullName: string, self
     return { comExpr: "win32$.comtypes.IUnknown", tsOut: "win32$.comtypes.InterfacePointer<typeof win32$.comtypes.IUnknown> | null" };
   }
   const targetDef = ctx.store.getType(fullName);
-  if (targetDef?.kind === "interface" && targetDef.guid) {
+  if (targetDef?.kind === "interface" && targetDef.guid && hasResolvableComBaseChain(ctx.store, targetDef)) {
     const ns = namespaceOf(fullName);
     const shortIdent = localIdentForFullName(fullName);
     const inSibling = ns !== ctx.targetNamespace && ctx.siblingNamespaces.has(ns) && !fullName.includes("+") && (!ctx.siblingExports.get(ns) || ctx.siblingExports.get(ns)!.has(shortIdent));
     if (ctx.neededInterfaces.has(fullName) || ctx.exportedFullNames.has(fullName) || inSibling) {
-      const ident = resolveTypeIdent(ctx, fullName);
+      const ident = resolveTypeIdent(ctx, fullName, true);
       return { comExpr: `win32$.comtypes.lazy(() => ${ident})`, tsOut: `win32$.comtypes.InterfacePointer<typeof ${ident}> | null` };
     }
   }
@@ -841,7 +996,20 @@ function classifyComParam(ctx: Win32GenContext, p: Win32Param, paramName: string
       if (inner.fullName === "Windows.Win32.Foundation.PWSTR" && !isIn) {
         return { flags: mkFlags(false, true), comTypeExpr: "win32$.comtypes.LPOLESTR", paramName, isInput: false, isOutput: true, isOptional: false, tsIn: "string | null", tsOut: "string | null" };
       }
-      if (BUILTIN_COM_INTERFACES[inner.fullName] || ctx.store.getType(inner.fullName)?.kind === "interface") {
+      const def = ctx.store.getType(inner.fullName);
+      if (def?.kind === "interface" && isNonComCppInterface(ctx.store, def)) {
+        return {
+          flags: mkFlags(isIn, true),
+          comTypeExpr: "win32$.ctypes.c_void_p",
+          paramName,
+          isInput: isIn,
+          isOutput: true,
+          isOptional: isIn && p.isOptional,
+          tsIn: "bigint | null",
+          tsOut: "bigint | null",
+        };
+      }
+      if (BUILTIN_COM_INTERFACES[inner.fullName] || def?.kind === "interface") {
         const iface = resolveComInterfaceBinding(ctx, inner.fullName, selfFullName, selfIdent);
         return {
           flags: mkFlags(isIn, true),
@@ -854,9 +1022,8 @@ function classifyComParam(ctx: Win32GenContext, p: Win32Param, paramName: string
           tsOut: iface.tsOut,
         };
       }
-      const def = ctx.store.getType(inner.fullName);
       if (def?.kind === "struct") {
-        const sIdent = resolveTypeIdent(ctx, def.fullName);
+        const sIdent = resolveTypeIdent(ctx, def.fullName, true);
         return {
           flags: mkFlags(isIn, true),
           comTypeExpr: sIdent,
@@ -909,11 +1076,14 @@ function classifyComParam(ctx: Win32GenContext, p: Win32Param, paramName: string
     if (ref.fullName === "Windows.Win32.System.Variant.VARIANT") {
       return { flags: mkFlags(true, false), comTypeExpr: "win32$.comtypes.VARIANT", paramName, isInput: true, isOutput: false, isOptional: p.isOptional, tsIn: "unknown", tsOut: "unknown" };
     }
-    if (BUILTIN_COM_INTERFACES[ref.fullName] || ctx.store.getType(ref.fullName)?.kind === "interface") {
+    const namedDef = ctx.store.getType(ref.fullName);
+    if (BUILTIN_COM_INTERFACES[ref.fullName] || (namedDef?.kind === "interface" && !isNonComCppInterface(ctx.store, namedDef))) {
       const iface = resolveComInterfaceBinding(ctx, ref.fullName, selfFullName, selfIdent);
       return { flags: mkFlags(true, false), comTypeExpr: iface.comExpr, paramName, isInput: true, isOutput: false, isOptional: p.isOptional, tsIn: "win32$.comtypes.ComObject | null", tsOut: iface.tsOut };
     }
-    const namedDef = ctx.store.getType(ref.fullName);
+    if (namedDef?.kind === "interface") {
+      return { flags: mkFlags(true, false), comTypeExpr: "win32$.ctypes.c_void_p", paramName, isInput: true, isOutput: false, isOptional: p.isOptional, tsIn: "Buffer | ArrayBufferView | bigint | null", tsOut: "bigint | null" };
+    }
     if (namedDef?.kind === "typedef") {
       if (namedDef.stringKind === "utf16") {
         return { flags: mkFlags(true, false), comTypeExpr: "win32$.ctypes.c_wchar_p", paramName, isInput: true, isOutput: false, isOptional: p.isOptional, tsIn: "string | null", tsOut: "string | null" };
@@ -945,7 +1115,7 @@ function classifyComParam(ctx: Win32GenContext, p: Win32Param, paramName: string
       }
       const innerDef = ctx.store.getType(ref.inner.fullName);
       if (innerDef?.kind === "struct") {
-        const sIdent = resolveTypeIdent(ctx, innerDef.fullName);
+        const sIdent = resolveTypeIdent(ctx, innerDef.fullName, true);
         return {
           flags: mkFlags(true, false),
           comTypeExpr: `win32$.ctypes.POINTER(${sIdent})`,
@@ -974,9 +1144,9 @@ function classifyComParam(ctx: Win32GenContext, p: Win32Param, paramName: string
 }
 
 function emitComInterfaceDef(ctx: Win32GenContext, def: Win32ComInterfaceDef, ident: string, exported: boolean): string[] {
-  if (!def.guid) return [];
+  if (!hasResolvableComBaseChain(ctx.store, def)) return [];
   const kw = exported ? "export " : "";
-  const baseExpr = def.base ? (BUILTIN_COM_INTERFACES[def.base] ?? resolveTypeIdent(ctx, def.base)) : "win32$.comtypes.IUnknown";
+  const baseExpr = def.base ? (BUILTIN_COM_INTERFACES[def.base] ?? resolveTypeIdent(ctx, def.base, true)) : "win32$.comtypes.IUnknown";
 
   // Precompute raw method names to avoid propget/propput name collisions.
   const rawNames = new Set(def.methods.map((m) => safeIdent(m.name)));
@@ -994,13 +1164,17 @@ function emitComInterfaceDef(ctx: Win32GenContext, def: Win32ComInterfaceDef, id
     readonly isAccessor: boolean;
   }
 
+  // Prevent parameter identifiers from shadowing `typeof <InterfaceIdent>` / `typeof <alias>.<Ident>` in return types (e.g. `Mmc.Node.GetParent(Node)`).
+  const reservedTypeValueIdents = new Set<string>([ident, ...ctx.emittedTypeNames.values(), ...ctx.siblingImports.values()]);
+
   const prepared: PreparedMethod[] = [];
   for (const m of def.methods) {
     const seenParams = new Set<string>();
     const bindings = m.params.map((p, idx) => {
-      let pName = safeIdent(p.name || `arg${idx}`);
+      const baseParamName = safeIdent(p.name || `arg${idx}`);
+      let pName = reservedTypeValueIdents.has(baseParamName) ? `${baseParamName}$` : baseParamName;
       let n = 2;
-      while (seenParams.has(pName)) pName = `${safeIdent(p.name || `arg${idx}`)}_${n++}`;
+      while (seenParams.has(pName) || reservedTypeValueIdents.has(pName)) pName = `${baseParamName}_${n++}`;
       seenParams.add(pName);
       return classifyComParam(ctx, p, pName, def.fullName, ident);
     });
@@ -1087,8 +1261,9 @@ function emitComInterfaceDef(ctx: Win32GenContext, def: Win32ComInterfaceDef, id
     }
   };
 
+  const guidLabel = def.guid ?? "base-vtable";
   const lines: string[] = [];
-  lines.push(`/** Methods of Win32 COM interface ${def.fullName} (${def.guid}) */`);
+  lines.push(`/** Methods of Win32 COM interface ${def.fullName} (${guidLabel}) */`);
   lines.push(`${kw}interface ${ident}Methods extends ${asyncBase} {`);
   for (const pm of prepared) {
     const argsStr = formatParams(pm.bindings);
@@ -1106,11 +1281,14 @@ function emitComInterfaceDef(ctx: Win32GenContext, def: Win32ComInterfaceDef, id
   emitComProps(lines);
   lines.push(`}`);
 
-  lines.push(`/** Win32 COM Interface ${def.fullName} (${def.guid}) */`);
+  lines.push(`/** Win32 COM Interface ${def.fullName} (${guidLabel}) */`);
   lines.push(`${kw}const ${ident}: win32$.comtypes.InterfaceDef<${ident}Methods, ${ident}SyncMethods> = /* @__PURE__ */ win32$.comtypes.COMInterface({`);
   lines.push(`  name: ${JSON.stringify(def.name)},`);
-  lines.push(`  iid: ${JSON.stringify(def.guid)},`);
+  lines.push(`  iid: ${JSON.stringify(def.guid ?? "{00000000-0000-0000-0000-000000000000}")},`);
   lines.push(`  extends: ${baseExpr},`);
+  if (!def.guid) {
+    lines.push(`  register: false,`);
+  }
   lines.push(`  methods: [`);
   for (const pm of prepared) {
     const idlLiteral = `[${pm.idlFlags.map((f) => JSON.stringify(f)).join(", ")}]`;
@@ -1140,12 +1318,15 @@ function emitCoClassDef(def: Win32CoClassDef, ident: string, exported: boolean):
 }
 
 function emitDelegateDef(ctx: Win32GenContext, def: Win32DelegateDef, ident: string, exported: boolean): string[] {
-  const kw = exported ? "export " : "";
+  if (!exported) return [];
   const factory = def.callingConvention === "cdecl" ? "win32$.ctypes.CFUNCTYPE" : "win32$.ctypes.WINFUNCTYPE";
   const restype = ffiTypeFor(ctx, def.returnType, "return");
   const argTypes = def.params.map((p) => ffiTypeFor(ctx, p.type, "return"));
   const allArgs = [restype, ...argTypes].join(", ");
-  return [`/** Win32 callback ${def.fullName} (${def.callingConvention}) */`, `${kw}const ${ident} = /* @__PURE__ */ ${factory}(${allArgs});`];
+  const isEntity = (s: string) => /^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*$/.test(s);
+  const toType = (s: string) => (s === "null" ? "null" : isEntity(s) ? `typeof ${s}` : "win32$.ctypes.FFIType");
+  const typeAnnot = `: win32$.ctypes.FuncPtrFactory<${toType(restype)}, readonly [${argTypes.map(toType).join(", ")}]>`;
+  return [`/** Win32 callback ${def.fullName} (${def.callingConvention}) */`, `export const ${ident}${typeAnnot} = /* @__PURE__ */ ${factory}(${allArgs});`];
 }
 
 function emitFunctionDef(ctx: Win32GenContext, fn: Win32FunctionDef, usedTopNames: Set<string>): string[] {
@@ -1172,8 +1353,13 @@ function emitFunctionDef(ctx: Win32GenContext, fn: Win32FunctionDef, usedTopName
     };
   });
 
+  let targetParam = "target";
+  if (seenParams.has(targetParam)) {
+    targetParam = "target$";
+    while (seenParams.has(targetParam)) targetParam += "$";
+  }
   const paramList = paramEntries.map((p) => `${p.name}: ${p.ts}`).join(", ");
-  const callOnParamList = paramList ? `target: win32$.ctypes.ExecutorTarget, ${paramList}` : `target: win32$.ctypes.ExecutorTarget`;
+  const callOnParamList = paramList ? `${targetParam}: win32$.ctypes.ExecutorTarget, ${paramList}` : `${targetParam}: win32$.ctypes.ExecutorTarget`;
   const callArgs = paramEntries
     .map((p) => {
       if (p.unwrapKind === "ptr") return `win32$.unwrapWin32Pointer(${p.name})`;
@@ -1183,7 +1369,7 @@ function emitFunctionDef(ctx: Win32GenContext, fn: Win32FunctionDef, usedTopName
       return p.name;
     })
     .join(", ");
-  const callOnArgs = callArgs ? `target, ${callArgs}` : `target`;
+  const callOnArgs = callArgs ? `${targetParam}, ${callArgs}` : targetParam;
   const cacheVar = `fn_${fnIdent}$`;
   const bindFn = `bind_${fnIdent}$`;
 
@@ -1227,15 +1413,142 @@ function emitConstantDef(c: Win32ConstantDef, usedTopNames: Set<string>): string
     return [`export const ${ident}: win32$.Win32PropertyKey = /* @__PURE__ */ Object.freeze({ fmtid: /* @__PURE__ */ new win32$.comtypes.GUID(${JSON.stringify(c.propertyKey.fmtid)}), pid: ${c.propertyKey.pid} });`];
   }
   if (c.isGuid && typeof c.value === "string") {
-    return [`export const ${ident} = /* @__PURE__ */ new win32$.comtypes.GUID(${JSON.stringify(c.value)});`];
+    return [`export const ${ident}: win32$.comtypes.GUID = /* @__PURE__ */ new win32$.comtypes.GUID(${JSON.stringify(c.value)});`];
   }
   if (typeof c.value === "bigint") {
-    return [`export const ${ident} = ${c.value}n;`];
+    return [`export const ${ident}: ${c.value}n = ${c.value}n;`];
   }
   if (typeof c.value === "string") {
-    return [`export const ${ident} = ${JSON.stringify(c.value)};`];
+    return [`export const ${ident}: ${JSON.stringify(c.value)} = ${JSON.stringify(c.value)};`];
   }
-  return [`export const ${ident} = ${c.value};`];
+  const numType = typeof c.value === "number" && Number.isFinite(c.value) && /^-?\d+(?:\.\d+)?$/.test(String(c.value)) ? String(c.value) : "number";
+  return [`export const ${ident}: ${numType} = ${c.value};`];
+}
+
+function expandWin32IncludeTypes(
+  store: Win32MdStore,
+  includeTypes: Readonly<Record<string, readonly string[]>> | undefined,
+  allNamespaces: ReadonlySet<string>,
+  transitiveSignatures: boolean,
+): Readonly<Record<string, readonly string[]>> | undefined {
+  if (!includeTypes || !transitiveSignatures) return includeTypes;
+
+  const expandedSets = new Map<string, Set<string>>();
+  for (const [ns, list] of Object.entries(includeTypes)) {
+    expandedSets.set(ns, new Set(list));
+  }
+
+  type AnyWin32Def = Win32EnumDef | Win32TypedefDef | Win32StructDef | Win32ComInterfaceDef | Win32CoClassDef | Win32DelegateDef;
+  const visited = new Set<string>();
+  const queue: AnyWin32Def[] = [];
+
+  const enqueueNamed = (fullName: string, byPointer: boolean, forCom: boolean, isExplicitlyRequested = false, isComOut = false): void => {
+    if (BUILTIN_COM_INTERFACES[fullName] || fullName === "Windows.Win32.Foundation.HRESULT") return;
+    if (forCom && COM_SPECIAL_TYPES.has(fullName)) return;
+    const def = store.getType(fullName);
+    if (!def) return;
+    if (def.kind === "interface" && !hasResolvableComBaseChain(store, def)) return;
+    if (!isExplicitlyRequested && !isComOut && (byPointer || forCom) && def.kind === "interface") return;
+
+    if (!fullName.includes("+")) {
+      const depNs = namespaceOf(def.fullName);
+      if (allNamespaces.has(depNs)) {
+        const depSet = expandedSets.get(depNs);
+        if (depSet && depSet.size > 0) {
+          depSet.add(def.name);
+        }
+      } else if (!isExplicitlyRequested && isComOut && def.kind === "interface") {
+        // External `[Out]` COM interfaces outside `allNamespaces` safely fall back to `IUnknown` without pulling unimported subsystems.
+        return;
+      }
+    }
+    if (!visited.has(def.fullName)) {
+      visited.add(def.fullName);
+      queue.push(def);
+    }
+  };
+
+  const walkRef = (ref: Win32TypeRef, byPointer: boolean, forCom: boolean, ptrDepth = 0, isComOut = false): void => {
+    if (ref.kind === "ptr") {
+      if (ptrDepth >= 1 || ref.inner.kind !== "named") return;
+      const innerDef = store.getType(ref.inner.fullName);
+      if (!innerDef) return;
+      if (
+        innerDef.kind === "struct" ||
+        (isComOut &&
+          (innerDef.kind === "enum" ||
+            innerDef.kind === "typedef" ||
+            (innerDef.kind === "interface" && !BUILTIN_COM_INTERFACES[innerDef.fullName] && hasResolvableComBaseChain(store, innerDef) && allNamespaces.has(namespaceOf(innerDef.fullName)))))
+      ) {
+        walkRef(ref.inner, true, forCom, ptrDepth + 1, isComOut);
+      }
+    } else if (ref.kind === "fixedArray") {
+      walkRef(ref.element, false, forCom, 0, false);
+    } else if (ref.kind === "named") {
+      enqueueNamed(ref.fullName, byPointer, forCom, false, isComOut);
+    }
+  };
+
+  for (const [ns, list] of Object.entries(includeTypes)) {
+    if (!allNamespaces.has(ns) || list.length === 0) continue;
+    const nsContent = store.getNamespace(ns);
+    const allowSet = new Set(list);
+    for (const e of nsContent.enums) if (allowSet.has(e.name)) enqueueNamed(e.fullName, false, false, true);
+    for (const t of nsContent.typedefs) if (allowSet.has(t.name)) enqueueNamed(t.fullName, false, false, true);
+    for (const s of nsContent.structs) if (allowSet.has(s.name)) enqueueNamed(s.fullName, false, false, true);
+    for (const i of nsContent.interfaces) if (allowSet.has(i.name)) enqueueNamed(i.fullName, false, false, true);
+    for (const cc of nsContent.coclasses) if (allowSet.has(cc.name)) enqueueNamed(cc.fullName, false, false, true);
+    for (const d of nsContent.delegates) if (allowSet.has(d.name)) enqueueNamed(d.fullName, false, false, true);
+    for (const fn of nsContent.functions) {
+      if (!allowSet.has(fn.name)) continue;
+      if (fn.returnType.kind !== "ptr") walkRef(fn.returnType, false, false);
+      for (const p of fn.params) walkRef(p.type, false, false);
+    }
+  }
+
+  while (queue.length > 0) {
+    const def = queue.pop()!;
+    switch (def.kind) {
+      case "typedef":
+        if (def.stringKind === null && !def.isBool && !def.isHresult && !isPointerUnderlying(def.underlying)) {
+          walkRef(def.underlying, false, false);
+        }
+        break;
+      case "delegate":
+        if (def.returnType.kind !== "ptr") walkRef(def.returnType, false, true);
+        for (const p of def.params) walkRef(p.type, false, true);
+        break;
+      case "struct":
+        for (const nested of def.nestedStructs) {
+          if (!visited.has(nested.fullName)) {
+            visited.add(nested.fullName);
+            queue.push(nested);
+          }
+        }
+        for (const f of def.fields) walkRef(f.type, false, false);
+        break;
+      case "interface":
+        if (def.base && !BUILTIN_COM_INTERFACES[def.base]) {
+          enqueueNamed(def.base, false, false, true);
+        }
+        for (const m of def.methods) {
+          if (m.returnType.kind !== "ptr") walkRef(m.returnType, false, true);
+          for (const p of m.params) {
+            if (p.isBuffer || (p.isOut && p.type.kind !== "ptr")) continue;
+            walkRef(p.type, false, true, 0, p.isOut);
+          }
+        }
+        break;
+      default:
+        break;
+    }
+  }
+
+  const out: Record<string, readonly string[]> = {};
+  for (const [ns, set] of expandedSets) {
+    out[ns] = [...set];
+  }
+  return out;
 }
 
 /**
@@ -1246,15 +1559,17 @@ function emitConstantDef(c: Win32ConstantDef, usedTopNames: Set<string>): string
 export function generateWin32NamespaceModule(store: Win32MdStore, namespace: string, options: GenerateWin32Options = {}): string {
   const importFrom = options.importFrom ?? "@node-ctypes/windows/win32";
   const siblingNamespaces = options.siblingNamespaces ?? new Set<string>();
+  const allNamespaces = new Set<string>([namespace, ...siblingNamespaces]);
+  const effectiveIncludeTypes = expandWin32IncludeTypes(store, options.includeTypes, allNamespaces, options.transitiveSignatures !== false);
   const nsContent = store.getNamespace(namespace);
 
-  const allowList = options.includeTypes?.[namespace];
+  const allowList = effectiveIncludeTypes?.[namespace];
   const allowSet = allowList && allowList.length > 0 ? new Set(allowList) : null;
 
   const siblingExports = new Map<string, ReadonlySet<string>>();
   for (const sibNs of siblingNamespaces) {
     if (sibNs === namespace) continue;
-    const sibAllow = options.includeTypes?.[sibNs];
+    const sibAllow = effectiveIncludeTypes?.[sibNs];
     if (sibAllow && sibAllow.length > 0) siblingExports.set(sibNs, new Set(sibAllow));
   }
 
@@ -1266,6 +1581,7 @@ export function generateWin32NamespaceModule(store: Win32MdStore, namespace: str
     emittedTypeNames: new Map(),
     exportedFullNames: new Set(),
     siblingImports: new Map(),
+    siblingValueImports: new Set(),
     neededEnums: new Map(),
     neededTypedefs: new Map(),
     neededStructs: new Map(),
@@ -1299,28 +1615,52 @@ export function generateWin32NamespaceModule(store: Win32MdStore, namespace: str
   for (const d of selectedDelegates) collectTypeDef(ctx, d, visited);
 
   for (const fn of selectedFunctions) {
-    collectTypeRef(ctx, fn.returnType, visited, false);
+    if (fn.returnType.kind !== "ptr") collectTypeRef(ctx, fn.returnType, visited, false);
     for (const p of fn.params) collectTypeRef(ctx, p.type, visited, false);
   }
 
-  const body: string[] = [];
+  interface CodeUnit {
+    readonly exported: boolean;
+    readonly idents: readonly string[];
+    readonly code: string;
+  }
+
+  const units: CodeUnit[] = [];
   const usedTopNames = new Set<string>();
+
+  const pushStructUnit = (def: Win32StructDef, ident: string, exported: boolean): void => {
+    const lines = emitStructDef(ctx, def, ident, exported);
+    if (!exported) {
+      // Split leading `interface ${ident}Fields { ... }` into its own prunable unit when not required by `Win32Structure<...Fields>` / `Win32Union<...Fields>`.
+      const fieldsHeaderIdx = lines.findIndex((l) => l.startsWith(`interface ${ident}Fields `));
+      if (fieldsHeaderIdx >= 0) {
+        let fieldsEndIdx = fieldsHeaderIdx;
+        while (fieldsEndIdx < lines.length && lines[fieldsEndIdx] !== "}") fieldsEndIdx++;
+        if (lines[fieldsHeaderIdx].endsWith("{}")) fieldsEndIdx = fieldsHeaderIdx;
+        const fieldsCode = lines.slice(fieldsHeaderIdx, fieldsEndIdx + 1).join("\n");
+        const restCode = [...lines.slice(0, fieldsHeaderIdx), ...lines.slice(fieldsEndIdx + 1)].join("\n");
+        units.push({ exported: false, idents: [`${ident}Fields`], code: fieldsCode });
+        units.push({ exported: false, idents: [ident], code: restCode });
+        return;
+      }
+    }
+    units.push({ exported, idents: [ident, `${ident}Fields`], code: lines.join("\n") });
+  };
 
   // 1. Typedefs
   for (const def of ctx.neededTypedefs.values()) {
     const ident = resolveTypeIdent(ctx, def.fullName);
     const exported = ctx.exportedFullNames.has(def.fullName);
     if (exported) usedTopNames.add(ident);
-    body.push(...emitTypedefDef(ctx, def, ident, exported));
+    units.push({ exported, idents: [ident], code: emitTypedefDef(ctx, def, ident, exported).join("\n") });
   }
-  if (ctx.neededTypedefs.size > 0) body.push("");
 
   // 2. Enums
   for (const def of ctx.neededEnums.values()) {
     const ident = resolveTypeIdent(ctx, def.fullName);
     const exported = ctx.exportedFullNames.has(def.fullName);
     if (exported) usedTopNames.add(ident);
-    body.push(...emitEnumDef(def, ident, exported), "");
+    units.push({ exported, idents: [ident], code: emitEnumDef(def, ident, exported).join("\n") });
   }
 
   // 3. Structs & Unions (topologically ordered)
@@ -1328,25 +1668,28 @@ export function generateWin32NamespaceModule(store: Win32MdStore, namespace: str
     const ident = resolveTypeIdent(ctx, def.fullName);
     const exported = ctx.exportedFullNames.has(def.fullName);
     if (exported) usedTopNames.add(ident);
-    body.push(...emitStructDef(ctx, def, ident, exported), "");
+    pushStructUnit(def, ident, exported);
   }
 
   // 4. COM Interfaces (topologically ordered)
   if (namespace === "Windows.Win32.System.Com") {
     if (ctx.exportedFullNames.has("Windows.Win32.System.Com.IUnknown")) {
       usedTopNames.add("IUnknown");
-      body.push(`export const IUnknown = win32$.comtypes.IUnknown;`, "");
+      units.push({ exported: true, idents: ["IUnknown"], code: `export const IUnknown: typeof win32$.comtypes.IUnknown = win32$.comtypes.IUnknown;` });
     }
     if (ctx.exportedFullNames.has("Windows.Win32.System.Com.IDispatch")) {
       usedTopNames.add("IDispatch");
-      body.push(`export const IDispatch = win32$.comtypes.IDispatch;`, "");
+      units.push({ exported: true, idents: ["IDispatch"], code: `export const IDispatch: typeof win32$.comtypes.IDispatch = win32$.comtypes.IDispatch;` });
     }
   }
   for (const def of topoSortInterfaces(ctx)) {
     const ident = resolveTypeIdent(ctx, def.fullName);
     const exported = ctx.exportedFullNames.has(def.fullName);
-    if (exported) usedTopNames.add(ident);
-    body.push(...emitComInterfaceDef(ctx, def, ident, exported), "");
+    const lines = emitComInterfaceDef(ctx, def, ident, exported);
+    if (lines.length > 0) {
+      if (exported) usedTopNames.add(ident);
+      units.push({ exported, idents: [ident, `${ident}Methods`, `${ident}SyncMethods`], code: lines.join("\n") });
+    }
   }
 
   // 4b. COM CoClasses
@@ -1354,41 +1697,86 @@ export function generateWin32NamespaceModule(store: Win32MdStore, namespace: str
     const ident = resolveTypeIdent(ctx, def.fullName);
     const exported = ctx.exportedFullNames.has(def.fullName);
     if (exported) usedTopNames.add(ident);
-    body.push(...emitCoClassDef(def, ident, exported), "");
+    units.push({ exported, idents: [ident], code: emitCoClassDef(def, ident, exported).join("\n") });
   }
 
   // 4c. Win32 Callbacks / Delegates (WINFUNCTYPE / CFUNCTYPE)
   for (const def of ctx.neededDelegates.values()) {
     const ident = resolveTypeIdent(ctx, def.fullName);
     const exported = ctx.exportedFullNames.has(def.fullName);
-    if (exported) usedTopNames.add(ident);
-    body.push(...emitDelegateDef(ctx, def, ident, exported), "");
+    const lines = emitDelegateDef(ctx, def, ident, exported);
+    if (lines.length > 0) {
+      if (exported) usedTopNames.add(ident);
+      units.push({ exported, idents: [ident], code: lines.join("\n") });
+    }
   }
 
   // 5. Constants
+  const constLines: string[] = [];
   for (const c of selectedConstants) {
-    body.push(...emitConstantDef(c, usedTopNames));
+    constLines.push(...emitConstantDef(c, usedTopNames));
   }
-  if (selectedConstants.length > 0) body.push("");
+  if (constLines.length > 0) {
+    units.push({ exported: true, idents: [], code: constLines.join("\n") });
+  }
 
   // 6. P/Invoke Functions
-  if (selectedFunctions.length > 0) {
-    for (const fn of selectedFunctions) {
-      body.push(...emitFunctionDef(ctx, fn, usedTopNames), "");
+  for (const fn of selectedFunctions) {
+    const lines = emitFunctionDef(ctx, fn, usedTopNames);
+    if (lines.length > 0) {
+      units.push({ exported: true, idents: [], code: lines.join("\n") });
     }
   }
 
-  const header: string[] = [`// Generated by @node-ctypes/windows (Win32) from Windows.Win32.winmd (${store.arch}) for namespace ${namespace}. Do not edit.`, `import * as win32$ from ${JSON.stringify(importFrom)};`];
-  for (const [sibNs, alias] of [...ctx.siblingImports.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
-    header.push(`import type * as ${alias} from "./${sibNs}.ts";`);
-  }
-  // If any runtime value (struct/enum/interface) is referenced from a sibling namespace, import as value instead of type-only.
-  const bodyText = body.join("\n");
-  for (let i = 2; i < header.length; i++) {
-    const match = /^import type \* as (\w+\$) from (".+");$/.exec(header[i]);
-    if (match && bodyText.includes(`${match[1]}.`)) {
-      header[i] = `import * as ${match[1]} from ${match[2]};`;
+  // Prune any unreferenced non-exported helper declarations via BFS reachability from exported roots (`--noUnusedLocals` cleanliness, cycle-safe).
+  const unexportedByIdent = new Map<string, CodeUnit[]>();
+  const reachableUnits = new Set<CodeUnit>();
+  const bfsQueue: CodeUnit[] = [];
+  for (const u of units) {
+    if (u.exported) {
+      reachableUnits.add(u);
+      bfsQueue.push(u);
+    } else {
+      for (const id of u.idents) {
+        let bucket = unexportedByIdent.get(id);
+        if (!bucket) {
+          bucket = [];
+          unexportedByIdent.set(id, bucket);
+        }
+        bucket.push(u);
+      }
     }
+  }
+  const identTokenRe = /[A-Za-z_$][A-Za-z0-9_$]*/g;
+  const commentOrStringRe = /\/\*[\s\S]*?\*\/|\/\/[^\r\n]*|"(?:\\.|[^"\\])*"/g;
+  while (bfsQueue.length > 0) {
+    const cur = bfsQueue.pop()!;
+    const stripped = cur.code.replace(commentOrStringRe, " ");
+    identTokenRe.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = identTokenRe.exec(stripped)) !== null) {
+      if (m.index > 0 && stripped.charCodeAt(m.index - 1) === 46 /* . */) continue;
+      const targets = unexportedByIdent.get(m[0]);
+      if (!targets) continue;
+      for (const dep of targets) {
+        if (!reachableUnits.has(dep)) {
+          reachableUnits.add(dep);
+          bfsQueue.push(dep);
+        }
+      }
+    }
+  }
+  const activeUnits = units.filter((u) => reachableUnits.has(u));
+
+  const bodyText = activeUnits.map((u) => u.code).join("\n\n");
+  const header: string[] = [`// Generated by @node-ctypes/windows (Win32) from Windows.Win32.winmd (${store.arch}) for namespace ${namespace}. Do not edit.`];
+  if (bodyText.includes("win32$.")) {
+    header.push(`import * as win32$ from ${JSON.stringify(importFrom)};`);
+  }
+  for (const [sibNs, alias] of [...ctx.siblingImports.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    if (!bodyText.includes(`${alias}.`)) continue;
+    const importKw = ctx.siblingValueImports.has(sibNs) ? "import" : "import type";
+    header.push(`${importKw} * as ${alias} from "./${sibNs}.ts";`);
   }
   header.push("");
 
@@ -1406,9 +1794,10 @@ export function writeWin32NamespaceModules(store: Win32MdStore, namespaces: read
   }
   mkdirSync(directory, { recursive: true });
   const siblingNamespaces = new Set(namespaces);
+  const effectiveIncludeTypes = expandWin32IncludeTypes(store, options.includeTypes, siblingNamespaces, options.transitiveSignatures !== false);
   const written: string[] = [];
   for (const ns of namespaces) {
-    const code = generateWin32NamespaceModule(store, ns, { ...options, siblingNamespaces });
+    const code = generateWin32NamespaceModule(store, ns, { ...options, includeTypes: effectiveIncludeTypes, transitiveSignatures: false, siblingNamespaces });
     const filePath = join(directory, `${ns}.ts`);
     writeFileSync(filePath, code, "utf8");
     written.push(filePath);

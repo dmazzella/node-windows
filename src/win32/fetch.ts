@@ -43,13 +43,17 @@ function newestWinMdIn(rootDir: string): string | null {
 
 /**
  * Locate a cached or locally installed `Windows.Win32.winmd`:
- * 1. `WIN32_METADATA_PATH` environment variable
- * 2. Local `node-windows` cache (`%LOCALAPPDATA%\node-windows\win32metadata\<ver>\Windows.Win32.winmd`)
- * 3. NuGet global package cache (`~/.nuget/packages/microsoft.windows.sdk.win32metadata/<ver>/Windows.Win32.winmd`)
+ * 1. `WIN32_METADATA_PATH` or `NODE_WINDOWS_WIN32_WINMD` environment variable
+ * 2. Workspace-local `.cache/winmd/<ver>/Windows.Win32.winmd`
+ * 3. Local `node-windows` cache (`%LOCALAPPDATA%\node-windows\win32metadata\<ver>\Windows.Win32.winmd`)
+ * 4. NuGet global package cache (`~/.nuget/packages/microsoft.windows.sdk.win32metadata/<ver>/Windows.Win32.winmd`)
  */
 export function defaultWin32WinMdPath(): string | null {
-  const envPath = process.env.WIN32_METADATA_PATH;
-  if (envPath && isValidWinMdFile(envPath)) return envPath;
+  for (const envPath of [process.env.WIN32_METADATA_PATH, process.env.NODE_WINDOWS_WIN32_WINMD]) {
+    if (envPath && isValidWinMdFile(envPath)) return envPath;
+  }
+  const localCache = newestWinMdIn(join(process.cwd(), ".cache", "winmd"));
+  if (localCache) return localCache;
   const cached = newestWinMdIn(defaultCacheRoot());
   if (cached) return cached;
   const nugetRoot = join(homedir(), ".nuget", "packages", "microsoft.windows.sdk.win32metadata");

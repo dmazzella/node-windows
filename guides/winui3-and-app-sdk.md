@@ -32,9 +32,28 @@ WinUI 3 requires an STA thread (`RO_INIT_SINGLETHREADED`) and a Win32 message pu
 - `waitAndPumpWin32Messages(timeoutMs?)` sleeps in the Windows kernel via `MsgWaitForMultipleObjectsEx` at ~0% CPU and wakes in microseconds on input/UI messages.
 - `startWin32MessageLoop(idleYieldMs?)` interleaves `waitAndPumpWin32Messages` with Node.js's libuv loop via `setImmediate` so UI input, promises, timers and `SIGINT` all stay responsive.
 
-## Subclassing `[Composable]` WinRT classes (`class App extends Application`)
+## Subclassing `[Composable]` WinRT classes (`Application`, `Panel`, `Control`, `Window`)
 
-WinUI 3 classes such as `Application`, `Window`, `Page` and `UserControl` use COM aggregation (`[Composable]`). Generated composable classes support direct ES6 `extends` inheritance with typed `override` methods (generated from `[OverridableAttribute]` interfaces in `.winmd`) and `super({ delegates, onError })`:
+WinUI 3 classes — both **public** `[Composable]` classes (`Application`, `Window`, `Page`, `UserControl`) and **protected** `[Composable]` abstract base classes (`Panel`, `Control`, `FrameworkElement`, `UIElement`) — support direct ES6 `extends` inheritance with typed void and value-returning `override` methods (generated from `[OverridableAttribute]` interfaces in `.winmd`), `super.<method>(...)` base calls forwarded cleanly to `innerUnknown` via `borrowOverrideBaseInterface`, and `super({ delegates, onError })`.
+
+When a protected `[Overridable]` hook shares its name with a public WinRT event on the class or an ancestor (for example `IControlOverrides::OnKeyDown` vs `UIElement.onKeyDown`), the overridable hook is emitted as `on<Event>Override` (`onKeyDownOverride`) so public event subscriptions (`control.onKeyDown(...)`) always remain available on every control.
+
+```typescript
+import { Panel } from "./winrt/Microsoft.UI.Xaml.Controls.ts";
+
+// Custom WinUI 3 layout panel overriding non-void `MeasureOverride(Size) -> Size`
+class MinSizePanel extends Panel {
+  override measureOverride(availableSize: { Width: number; Height: number }) {
+    const baseSize = super.measureOverride(availableSize);
+    return {
+      Width: Math.max(baseSize.Width, 240),
+      Height: Math.max(baseSize.Height, 64),
+    };
+  }
+}
+```
+
+Full `Application` subclassing example:
 
 ```typescript
 import { bootstrapWindowsAppRuntime, enablePerMonitorDpiAwareness, roInitialize, RO_INIT_SINGLETHREADED } from "@node-ctypes/windows";

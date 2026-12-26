@@ -1,6 +1,8 @@
 export * as ctypes from "node-ctypes";
 export * as comtypes from "@node-ctypes/comtypes";
 
+export const version = "0.3.0";
+
 export { BlobReader, decodeFieldSig, decodeMethodSig, Ecma335File, ElementType, readSigType, TableId } from "./ecma335/index.ts";
 export type {
   ClassLayoutRow,
@@ -43,6 +45,7 @@ export {
   awaitWinRTAsync,
   awaitWinRTAsyncWithProgress,
   bootstrapWindowsAppRuntime,
+  borrowOverrideBaseInterface,
   borrowWinRTInterface,
   boxBoolean,
   boxChar16,
@@ -80,6 +83,7 @@ export {
   enumSignature,
   eventHandlerPiid,
   EventRegistrationToken,
+  flushProjectedBases,
   generateNamespaceModule,
   getActivationFactory,
   getActivationFactoryFromDll,
@@ -103,6 +107,7 @@ export {
   IPropertyValue,
   IPropertyValueStatics,
   IReferenceRaw,
+  isWinRTInstanceOf,
   iterateIterable,
   iterateMapView,
   iterateVectorView,
@@ -129,6 +134,7 @@ export {
   readVectorView,
   referencePiid,
   registerActivationDll,
+  resolveProjectedBase,
   RO_INIT_MULTITHREADED,
   RO_INIT_SINGLETHREADED,
   roInitialize,
@@ -158,12 +164,14 @@ export {
   wrapMap,
   wrapVector,
   writeNamespaceModules,
+  writeWinRTOutPointer,
 } from "./winrt/index.ts";
 export type {
   AsyncStatusValue,
   AwaitAsyncOptions,
   ComposableWinRTClass,
   ComposedWinRTInstance,
+  CreateWinRTDelegateOptions,
   EventRegistrationTokenFields,
   GenerateOptions,
   ImplementWinRTOptions,
@@ -251,3 +259,6 @@ export type {
   Win32TypedefDef,
   Win32TypeRef,
 } from "./win32/index.ts";
+
+export { scanProjectImports } from "./codegen/scan.ts";
+export type { ScannedProjectImports, ScanProjectOptions } from "./codegen/scan.ts";

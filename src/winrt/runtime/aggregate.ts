@@ -1,8 +1,19 @@
-import { addressof, array, byref, c_int32, c_uint32, c_void_p, memmove, WINFUNCTYPE, writeValue } from "node-ctypes";
-import { COMInterface, COMPointer, E_FAIL, E_NOINTERFACE, HRESULT, S_OK, STDMETHOD, sync } from "@node-ctypes/comtypes";
+import { addressof, array, byref, c_char_p, c_int32, c_uint32, c_void_p, c_wchar_p, memmove, WINFUNCTYPE, writeValue } from "node-ctypes";
+import { COMError, COMInterface, COMPointer, E_FAIL, E_NOINTERFACE, HRESULT, S_OK, STDMETHOD, sync } from "@node-ctypes/comtypes";
 import type { InterfaceDef } from "@node-ctypes/comtypes";
 import { createHString } from "./native.ts";
 import { ATTACH_WINRT_AGGREGATE, WinRTObject } from "./object.ts";
+
+function aggregateSlotArgType(t: unknown): unknown {
+  if (t === c_wchar_p || t === c_char_p) return c_void_p;
+  if (typeof t === "function" || (typeof t === "object" && t !== null)) {
+    const meta = t as { _isPointerType?: boolean; _pointerTo?: unknown; _isFuncPtr?: boolean };
+    if (meta._isPointerType || meta._pointerTo !== undefined || meta._isFuncPtr) return c_void_p;
+  }
+  return t;
+}
+
+const UNHANDLED_OVERRIDE = Symbol("node-windows.unhandledOverride");
 
 const IID_IUnknown = "{00000000-0000-0000-C000-000000000046}";
 const IID_IInspectable = "{AF86E2E0-B12D-4C6A-9C5A-D7AA65101E90}";
@@ -58,6 +69,8 @@ export interface WinRTAggregateOptions {
 export interface WinRTAggregate extends Disposable {
   /** Outer `IInspectable*` address to pass as `baseInterface` to `Class.createComposed(agg.outerAddress, ...)`. */
   readonly outerAddress: bigint;
+  /** Attached non-delegating inner `IUnknown*`, or `null` if not yet attached or already disposed. */
+  readonly innerUnknown?: COMPointer | null;
   /** Attach the inner non-delegating `IInspectable*` returned by `Class.createComposed(...)`. */
   attachInner(innerAddress: bigint): void;
   /** Release the attached inner object and cached delegate references. */
@@ -225,8 +238,13 @@ export function createWinRTAggregate(options: WinRTAggregateOptions): WinRTAggre
     if (refCount > 0) refCount--;
     syncPin();
     if (refCount === 0 && !disposed && !inWrapperDispose) {
-      // Defer releasing libffi closures until this native Release() frame has returned.
-      queueMicrotask(dispose);
+      // Defer releasing libffi closures until this native Release() frame has returned,
+      // re-verifying `refCount === 0` in case the aggregate was resurrected before microtask drain.
+      queueMicrotask(() => {
+        if (refCount === 0 && !disposed && !inWrapperDispose) {
+          dispose();
+        }
+      });
     }
     return refCount;
   });
@@ -264,48 +282,71 @@ export function createWinRTAggregate(options: WinRTAggregateOptions): WinRTAggre
   callbacks.push(...inspectableSlots);
   outerInspectableAddr = makeComBlock(inspectableSlots);
 
+  const withStabilizedOuterRef = <R>(run: () => R): R => {
+    if (refCount > 0) return run();
+    refCount = 1;
+    try {
+      return run();
+    } finally {
+      refCount = Math.max(0, refCount - 1);
+    }
+  };
+
+  const forwardSlotToInner = (iface: InterfaceDef<any>, methodName: string, args: unknown[]): number => {
+    if (!innerUnknown || innerUnknown.released) return S_OK;
+    return withStabilizedOuterRef(() => {
+      let innerOv: COMPointer | null = null;
+      try {
+        const innerOut = new c_void_p(0n);
+        sync(innerUnknown!).QI(iface.iid._buffer, byref(innerOut));
+        const innerAddr = BigInt(innerOut.value ?? 0n);
+        if (!innerAddr) return S_OK;
+        innerOv = COMPointer.fromAddress(innerAddr, iface);
+        const target = sync(innerOv) as unknown as Record<string, (...a: unknown[]) => unknown>;
+        const res = target[methodName](...args);
+        return typeof res === "number" ? res : S_OK;
+      } catch (err) {
+        return typeof (err as { hresult?: unknown })?.hresult === "number" ? (err as { hresult: number }).hresult : E_FAIL;
+      } finally {
+        if (innerOv && !innerOv.released) innerOv.Release();
+      }
+    });
+  };
+
   for (const spec of options.overrides ?? []) {
     const methods = spec.iface.allMethods;
     const slots: Array<{ readonly pointer: bigint }> = [...inspectableSlots];
     for (let i = 6; i < methods.length; i++) {
       const m = methods[i];
       const fn = spec.impl[m.name];
-      const restype = m.restype === HRESULT ? c_int32 : m.restype;
+      const restype = m.restype === HRESULT ? c_int32 : aggregateSlotArgType(m.restype);
+      const argtypes = m.argtypes.map(aggregateSlotArgType);
       const cb = WINFUNCTYPE(
         restype as any,
         c_void_p,
-        ...(m.argtypes as any[]),
+        ...(argtypes as any[]),
       )((_self: unknown, ...args: unknown[]) => {
         if (!fn) {
-          if (!innerUnknown || innerUnknown.released) return S_OK;
-          let innerOv: COMPointer | null = null;
-          try {
-            const innerOut = new c_void_p(0n);
-            sync(innerUnknown).QI(spec.iface.iid._buffer, byref(innerOut));
-            const innerAddr = BigInt(innerOut.value ?? 0n);
-            if (!innerAddr) return S_OK;
-            innerOv = COMPointer.fromAddress(innerAddr, spec.iface);
-            const target = sync(innerOv) as unknown as Record<string, (...a: unknown[]) => unknown>;
-            const res = target[m.name](...args);
-            return typeof res === "number" ? res : S_OK;
-          } catch (err) {
-            return typeof (err as { hresult?: unknown })?.hresult === "number" ? (err as { hresult: number }).hresult : E_FAIL;
-          } finally {
-            if (innerOv && !innerOv.released) innerOv.Release();
-          }
+          return forwardSlotToInner(spec.iface, m.name, args);
         }
         try {
           const res = fn(...args);
+          if ((res as unknown) === UNHANDLED_OVERRIDE) {
+            return forwardSlotToInner(spec.iface, m.name, args);
+          }
           return typeof res === "number" ? res : S_OK;
         } catch (err) {
+          const hr = err instanceof COMError && err.hresult < 0 ? err.hresult : E_FAIL;
           if (options.onError) {
             options.onError(err, m.name);
-            return E_FAIL;
+            return hr;
           }
-          queueMicrotask(() => {
-            throw err;
-          });
-          return E_FAIL;
+          if (!(err instanceof COMError)) {
+            queueMicrotask(() => {
+              throw err;
+            });
+          }
+          return hr;
         }
       });
       callbacks.push(cb);
@@ -348,6 +389,9 @@ export function createWinRTAggregate(options: WinRTAggregateOptions): WinRTAggre
 
   aggregate = {
     outerAddress: outerInspectableAddr,
+    get innerUnknown(): COMPointer | null {
+      return innerUnknown && !innerUnknown.released ? innerUnknown : null;
+    },
     attachInner,
     dispose,
     [Symbol.dispose]: dispose,
@@ -463,7 +507,7 @@ export function prepareWinRTSubclass<T extends WinRTObject>(
         hasAny = true;
         impl[m.slot] = (...rawArgs: any[]) => {
           const self = managed.getWrapper<T>();
-          if (!self) return S_OK;
+          if (!self) return UNHANDLED_OVERRIDE as unknown as number;
           return m.invoke(self, ...rawArgs);
         };
       }
@@ -534,7 +578,7 @@ export function composeWinRTClass<T extends WinRTObject>(
         name,
         (...args: unknown[]) => {
           const self = managed.getWrapper<T>();
-          if (!self) return S_OK;
+          if (!self) return UNHANDLED_OVERRIDE as unknown as number;
           return fn(self, ...args);
         },
       ]),

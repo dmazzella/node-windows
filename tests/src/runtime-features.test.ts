@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { resolve } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { describe, it } from "node:test";
+import { pathToFileURL } from "node:url";
 import { addressof, array, byref, c_bool, c_char_p, c_double, c_float, c_int32, c_uint16, c_uint32, c_uint64, c_uint8, c_void_p, c_wchar_p, create_string_buffer, create_unicode_buffer, memmove, sizeof, Structure, WINFUNCTYPE, writeValue } from "node-ctypes";
-import { COMError, COMInterface, COMObject, COMPointer, CoTaskMemFree, E_ACCESSDENIED, GUID, HRESULT, IAgileObject as ComIAgileObject, IMarshal, IUnknown, IWeakReferenceSource, S_OK, STDMETHOD, sync } from "@node-ctypes/comtypes";
+import { COMError, COMInterface, COMObject, COMPointer, CoTaskMemFree, E_ACCESSDENIED, GUID, HRESULT, IAgileObject as ComIAgileObject, IMarshal, IUnknown, IWeakReference, IWeakReferenceSource, S_OK, STDMETHOD, sync } from "@node-ctypes/comtypes";
 import {
   activateInstance,
   AsyncStatus,
@@ -35,10 +39,12 @@ import {
   createHString,
   createStaExecutor,
   createTypedEventHandler,
+  createWinRTAggregate,
   createWinRTDelegate,
   dateToWinRTDateTime,
   deleteHString,
   duplicateHString,
+  flushProjectedBases,
   getActivationFactory,
   getPropertyType,
   IAgileObject,
@@ -58,6 +64,7 @@ import {
   marshalInspectableArg,
   marshalReferenceArg,
   pinterfaceSignature,
+  prepareWinRTSubclass,
   PropertyType,
   pumpWin32Messages,
   queryWinRTArgPointer,
@@ -65,6 +72,7 @@ import {
   readReference,
   readVectorView,
   referencePiid,
+  resolveProjectedBase,
   roInitialize,
   startWin32MessageLoop,
   TrustLevel,
@@ -73,6 +81,7 @@ import {
   unwrapWin32OutAnsiString,
   unwrapWin32WideString,
   waitAndPumpWin32Messages,
+  version,
   WINRT_GENERIC_GUIDS,
   Win32Structure,
   winRTDateTimeToDate,
@@ -80,6 +89,7 @@ import {
   WinRTStruct,
   wrapMap,
   wrapVector,
+  writeWinRTOutPointer,
 } from "../../dist/index.js";
 
 const skip = process.platform !== "win32" && "WinRT requires Windows";
@@ -1154,5 +1164,329 @@ describe("WinRT runtime features (comtypes 0.4 integration, WeakRef, PropertyVal
     assert.deepEqual(earlyIt.return?.(), { done: true, value: undefined });
     assert.equal(earlyReleased, true, "iterateVectorView.return() before first .next() must release adopted COM pointer immediately");
     assert.deepEqual(earlyIt.next(), { done: true, value: undefined });
+
+    // 0.3.0: Node.js 24+ `require(esm)` CommonJS parity across all package exports + `version`
+    assert.equal(version, "0.3.0");
+    const cjsRequire = createRequire(import.meta.url);
+    const pkgJsonPath = resolve(import.meta.dirname, "../../package.json");
+    const cjsFromPkg = createRequire(pkgJsonPath);
+    const cjsMain = cjsFromPkg("@node-ctypes/windows");
+    assert.equal(cjsMain.version, "0.3.0");
+    assert.equal(cjsMain.WinRTObject, WinRTObject);
+    for (const sub of [
+      "@node-ctypes/windows/win32",
+      "@node-ctypes/windows/winrt",
+      "@node-ctypes/windows/ecma335",
+      "@node-ctypes/windows/metadata",
+      "@node-ctypes/windows/codegen",
+    ]) {
+      const mod = cjsFromPkg(sub);
+      assert.equal(typeof mod, "object");
+    }
+    void cjsRequire;
+
+    // 0.3.0: `resolveProjectedBase` + `flushProjectedBases` deferred TDZ resolution & `WinRTObject[Symbol.hasInstance]`
+    let deferredParent: typeof WinRTObject | undefined;
+    class DeferredChild extends (resolveProjectedBase(() => {
+      if (!deferredParent) throw new ReferenceError("Simulated circular ESM TDZ");
+      return deferredParent;
+    }) as typeof WinRTObject) {
+      static readonly className = "Test.DeferredChild";
+      static readonly ancestorClassNames = new Set(["Test.DeferredParent", "Test.ExternalBase"]);
+    }
+    class ActualParent extends WinRTObject {
+      static readonly className = "Test.DeferredParent";
+      parentPing(): number {
+        return 77;
+      }
+    }
+    deferredParent = ActualParent;
+    flushProjectedBases();
+
+    using propSetForInst = new WinRTObject(activateInstance("Windows.Foundation.Collections.PropertySet"));
+    using childInst = new DeferredChild(COMPointer.fromAddress(propSetForInst.address, IInspectable, { addRef: true }));
+    assert.equal(childInst instanceof ActualParent, true);
+    assert.equal((childInst as unknown as ActualParent).parentPing(), 77);
+    class SeparateExternalBase extends WinRTObject {
+      static readonly className = "Test.ExternalBase";
+    }
+    class UnrelatedProjectedClass extends WinRTObject {
+      static readonly className = "Test.UnrelatedClass";
+    }
+    assert.equal(childInst instanceof SeparateExternalBase, true, "Symbol.hasInstance must match ancestorClassNames across separately generated projections");
+    assert.equal(childInst instanceof UnrelatedProjectedClass, false);
+
+    // 0.3.0: Value-returning `createWinRTDelegate(..., { propagateErrorAsHresult: true })` & leak-safe `writeWinRTOutPointer`
+    const valDelIid = "{22334455-6677-8899-AABB-CCDDEEFF0011}";
+    let shouldThrowDel = false;
+    using valDel = createWinRTDelegate(
+      valDelIid,
+      [c_int32, c_void_p],
+      (x: number, outPtr: bigint | null) => {
+        const outAddr = BigInt(outPtr ?? 0n);
+        if (!outAddr) return -2147467261;
+        if (shouldThrowDel) throw new Error("delegate-value-error");
+        writeWinRTOutPointer(outAddr, marshalInspectableArg(`Value_${x}`));
+        return S_OK;
+      },
+      { propagateErrorAsHresult: true },
+    );
+    const IValDelCaller = COMInterface({
+      name: "IValDelCaller",
+      iid: valDelIid,
+      extends: IUnknown,
+      methods: [STDMETHOD(HRESULT, "Invoke", [c_int32, c_void_p])],
+    });
+    using valCaller = valDel.QueryInterface(IValDelCaller);
+    const outBoxedPtr = new c_void_p(0n);
+    sync(valCaller).Invoke(99, byref(outBoxedPtr));
+    assert.ok(outBoxedPtr.value && outBoxedPtr.value !== 0n);
+    {
+      using adoptedBoxed = COMPointer.fromAddress(BigInt(outBoxedPtr.value), IInspectable);
+      assert.equal(unboxValue(adoptedBoxed), "Value_99");
+    }
+    // Null `[out, retval]` returns E_POINTER and `writeWinRTOutPointer(0n, ...)` releases `owned` without leaking
+    assert.throws(() => sync(valCaller).Invoke(1, 0n), (e: unknown) => e instanceof COMError && e.hresult === -2147467261);
+    const leakTestMarshalled = marshalInspectableArg("ShouldBeReleasedOnNullOut");
+    assert.ok(leakTestMarshalled.owned && !leakTestMarshalled.owned.released);
+    assert.throws(() => writeWinRTOutPointer(0n, leakTestMarshalled), (e: unknown) => e instanceof COMError && e.hresult === -2147467261);
+    assert.equal(leakTestMarshalled.owned.released, true, "writeWinRTOutPointer must release owned COMPointer when outAddr is 0n");
+    // Thrown JS error translates to E_FAIL (-2147467259) without unhandled microtask crash
+    shouldThrowDel = true;
+    assert.throws(() => sync(valCaller).Invoke(2, byref(outBoxedPtr)), (e: unknown) => e instanceof COMError && e.hresult === -2147467259);
+
+    // 0.3.0: CLI `node-windows generate --scan <dir> --js` fast `.js` + `.d.ts` emission & execution
+    const cliScanDir = mkdtempSync(join(tmpdir(), "node-windows-cli-scan-"));
+    try {
+      const appDir = join(cliScanDir, "src");
+      const genOutDir = join(appDir, "winrt");
+      mkdirSync(appDir, { recursive: true });
+      writeFileSync(join(cliScanDir, "package.json"), JSON.stringify({ type: "module" }), "utf8");
+      writeFileSync(
+        join(appDir, "main.ts"),
+        [
+          `import { Uri } from "./winrt/Windows.Foundation.js";`,
+          `import { Language } from "./winrt/Windows.Globalization.js";`,
+          `using u = Uri.createUri("https://example.org/scan");`,
+          `using l = Language.createLanguage("en-US");`,
+          `console.log(u.host, l.languageTag);`,
+        ].join("\n"),
+        "utf8",
+      );
+      const scanCliRes = spawnSync(process.execPath, [cliPath, "generate", "--scan", appDir, "--import", distUrl, "--js"], {
+        encoding: "utf8",
+      });
+      assert.equal(scanCliRes.status, 0, scanCliRes.stderr);
+      assert.equal(existsSync(join(genOutDir, "Windows.Foundation.js")), true);
+      assert.equal(existsSync(join(genOutDir, "Windows.Foundation.d.ts")), true);
+      assert.equal(existsSync(join(genOutDir, "Windows.Foundation.ts")), false, "--js must remove temporary .ts files");
+      assert.equal(existsSync(join(genOutDir, "Windows.Globalization.js")), true);
+      assert.equal(existsSync(join(genOutDir, "Windows.Globalization.d.ts")), true);
+      assert.equal(
+        readFileSync(join(genOutDir, "Windows.Globalization.js"), "utf8").startsWith("// Generated by @node-ctypes/windows"),
+        true,
+        "[MEDIUM-1]: --js output must preserve // Generated by @node-ctypes/windows header at byte 0",
+      );
+
+      // Execute the scanned project directly against the emitted `.js` WinRT modules!
+      const runScannedRes = spawnSync(process.execPath, [join(appDir, "main.ts")], { encoding: "utf8" });
+      assert.equal(runScannedRes.status, 0, runScannedRes.stderr);
+      assert.match(runScannedRes.stdout, /example\.org en-US/);
+
+      // [MEDIUM-1] regression: idempotent second `--scan <dir> --js` run after removing `Windows.Globalization` import
+      // must skip previously generated `.js` files in `genOutDir` rather than scanning them as user code!
+      rmSync(genOutDir, { recursive: true, force: true });
+      mkdirSync(genOutDir, { recursive: true });
+      writeFileSync(
+        join(genOutDir, "Windows.Globalization.js"),
+        `var __addDisposableResource = function() {};\n// Generated by @node-ctypes/windows from WinRT metadata\nimport * as x from "./Windows.Storage.js";\n`,
+        "utf8",
+      );
+      writeFileSync(
+        join(appDir, "main.ts"),
+        [`import { Uri } from "./winrt/Windows.Foundation.js";`, `using u = Uri.createUri("https://example.org/scan2");`, `console.log(u.host);`].join("\n"),
+        "utf8",
+      );
+      const rescanCliRes = spawnSync(process.execPath, [cliPath, "generate", "--scan", appDir, "--import", distUrl, "--js"], {
+        encoding: "utf8",
+      });
+      assert.equal(rescanCliRes.status, 0, rescanCliRes.stderr);
+      assert.equal(existsSync(join(genOutDir, "Windows.Storage.js")), false, "previously generated .js with helper prologue must not be scanned as user source");
+
+      // Finding #10 regression: `--scan <dir> --out <sameDir>` must not exclude the scan directory itself!
+      const sameDir = mkdtempSync(join(tmpdir(), "node-windows-cli-samedir-"));
+      try {
+        writeFileSync(join(sameDir, "entry.ts"), `import { Uri } from "./Windows.Foundation.ts";\nvoid Uri;\n`, "utf8");
+        const sameRes = spawnSync(process.execPath, [cliPath, "generate", "--scan", sameDir, "--out", sameDir, "--import", distUrl], {
+          encoding: "utf8",
+        });
+        assert.equal(sameRes.status, 0, sameRes.stderr);
+        assert.equal(existsSync(join(sameDir, "Windows.Foundation.ts")), true);
+      } finally {
+        rmSync(sameDir, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(cliScanDir, { recursive: true, force: true });
+    }
+
+    // Finding #3 regression: `asWeak().resolve()` on an ES6 subclass of a `[Composable]` WinRT class
+    // must wrap the resolved `COMPointer` directly without re-running `createComposed`!
+    let mockComposeCount = 0;
+    const IUnknownQIRaw = COMInterface({
+      name: "IUnknownQIRaw",
+      iid: "{00000000-0000-0000-C000-000000000046}",
+      methods: [STDMETHOD(HRESULT, "QI", [c_void_p, c_void_p]), STDMETHOD(c_uint32, "AR", []), STDMETHOD(c_uint32, "Rel", [])],
+    });
+    class AggregatedMockWeakRef extends COMObject {
+      static _com_interfaces_ = [IWeakReference];
+      readonly #outerAddr: bigint;
+      constructor(outerAddr: bigint) {
+        super();
+        this.#outerAddr = outerAddr;
+      }
+      Resolve(riid: GUID | bigint | Buffer, outPtr: bigint | null): number {
+        const outAddr = BigInt(outPtr ?? 0n);
+        if (!outAddr) return -2147467261;
+        const outerView = COMPointer.fromAddress(this.#outerAddr, IUnknownQIRaw);
+        try {
+          const riidArg = riid instanceof GUID ? addressof(riid) : riid;
+          return sync(outerView).QI(riidArg, outAddr) as number;
+        } finally {
+          outerView.detach();
+        }
+      }
+    }
+    const IWeakReferenceSourceRaw = COMInterface({
+      name: "IWeakReferenceSourceRaw",
+      iid: "{00000038-0000-0000-C000-000000000046}",
+      extends: IUnknown,
+      methods: [STDMETHOD(HRESULT, "GetWeakRefRaw", [c_void_p])],
+    });
+    class AggregatedMockInner extends COMObject {
+      static _com_interfaces_ = [IClosable, IWeakReferenceSourceRaw];
+      readonly #outerAddr: bigint;
+      constructor(outerAddr: bigint) {
+        super();
+        this.#outerAddr = outerAddr;
+      }
+      Close(): number {
+        return S_OK;
+      }
+      GetWeakRefRaw(outPtr: bigint | null): number {
+        const outAddr = BigInt(outPtr ?? 0n);
+        if (!outAddr) return -2147467261;
+        const wr = new AggregatedMockWeakRef(this.#outerAddr);
+        writeValue(outAddr, c_void_p, wr.QueryInterface(IWeakReference).detach());
+        return S_OK;
+      }
+    }
+    class MockComposableBase extends WinRTObject {
+      static readonly className = "Test.MockComposableBase";
+      static get defaultInterface() {
+        return IInspectable;
+      }
+      static createComposed(outerAddr: bigint) {
+        mockComposeCount++;
+        const inner = new AggregatedMockInner(outerAddr);
+        const innerPtr = inner.QueryInterface(IUnknown).detach();
+        const outerPtr = COMPointer.fromAddress(outerAddr, IInspectable, { addRef: true });
+        return { instance: new MockComposableBase(outerPtr), inner: innerPtr };
+      }
+      constructor(pointerOrOptions?: COMPointer, aggregate$?: Disposable | null) {
+        if (pointerOrOptions instanceof COMPointer) {
+          super(pointerOrOptions, aggregate$);
+          return;
+        }
+        const prepared = prepareWinRTSubclass<MockComposableBase>(new.target, MockComposableBase, []);
+        super(prepared.pointer, prepared.aggregate);
+        prepared.selfRef.current = this;
+      }
+    }
+    class UserComposableSub extends MockComposableBase {
+      constructor() {
+        super();
+      }
+    }
+    {
+      using subInst = new UserComposableSub();
+      assert.equal(mockComposeCount, 1);
+      using weakSub = subInst.asWeak();
+      using resolvedSub = weakSub.resolve();
+      assert.ok(resolvedSub);
+      assert.equal(mockComposeCount, 1, "weak.resolve() must not re-invoke createComposed");
+      assert.equal(resolvedSub.raw.isSameObject(subInst.raw), true);
+      assert.equal(resolvedSub instanceof MockComposableBase, true);
+      assert.equal(subInst instanceof UserComposableSub, true);
+      assert.equal(resolvedSub instanceof UserComposableSub, false, "R2-2: base wrapper from weak.resolve() must not match user ES6 subclass");
+      using plainBase = new MockComposableBase(COMPointer.fromAddress(subInst.address, IInspectable, { addRef: true }));
+      assert.equal(plainBase instanceof UserComposableSub, false, "R2-2: base/sibling WinRT wrapper must not match user ES6 subclass via inherited className");
+    }
+
+    // Finding #5 regression: `createWinRTAggregate` `releaseCb` resurrection before microtask drain must NOT dispose live vtable closures!
+    const IResurrectOv = COMInterface({
+      name: "IResurrectOv",
+      iid: "{778899AA-BBCC-DDEE-FF00-112233445566}",
+      extends: IInspectable,
+      methods: [STDMETHOD(HRESULT, "Ping", [c_int32])],
+    });
+    let resurrectSeen = 0;
+    const resAgg = createWinRTAggregate({
+      className: "Test.Resurrect",
+      overrides: [
+        {
+          iface: IResurrectOv,
+          impl: {
+            Ping(x: number) {
+              resurrectSeen = x;
+              return S_OK;
+            },
+          },
+        },
+      ],
+    });
+    // Drop initial ref `1 -> 0` via COM Release (schedules microtask), then immediately resurrect `0 -> 1` via QI before microtask runs!
+    const initialOuter = COMPointer.fromAddress(resAgg.outerAddress, IInspectable);
+    initialOuter.Release();
+    const resurrectedOv = COMPointer.fromAddress(resAgg.outerAddress, IInspectable, { addRef: true }).QueryInterface(IResurrectOv);
+    // Note: temporary AddRef'd IInspectable above must also drop its ref so only `resurrectedOv` holds 1 ref
+    COMPointer.fromAddress(resAgg.outerAddress, IInspectable).Release();
+    await Promise.resolve();
+    await Promise.resolve();
+    // Microtasks have drained — vtable closure MUST still be alive!
+    sync(resurrectedOv).Ping(777);
+    assert.equal(resurrectSeen, 777);
+    resurrectedOv.Release();
+    await Promise.resolve();
+
+    // Finding #9 regression: synchronous fractional `timeoutMs` expiry in `awaitWinRTAction` must not fall through to `put_Completed`
+    let putCompletedAfterExpiry = false;
+    class SyncExpireAction extends COMObject {
+      static _com_interfaces_ = [IAsyncAction, IAsyncInfo];
+      get_Status(out: bigint | null): number {
+        // Busy-wait 2ms so `Date.now() + 0.001` is guaranteed expired before `armTimer()` runs
+        const start = Date.now();
+        while (Date.now() - start < 2) {
+          // spin 2ms
+        }
+        if (out) writeValue(out, c_int32, AsyncStatus.Started);
+        return S_OK;
+      }
+      put_Completed(): number {
+        putCompletedAfterExpiry = true;
+        return S_OK;
+      }
+      GetResults(): number {
+        return S_OK;
+      }
+      Cancel(): number {
+        return S_OK;
+      }
+      Close(): number {
+        return S_OK;
+      }
+    }
+    const syncExp = new SyncExpireAction();
+    await assert.rejects(awaitWinRTAction(syncExp.QueryInterface(IAsyncAction).detach(), { timeoutMs: 0.001 }), /timed out/);
+    assert.equal(putCompletedAfterExpiry, false, "put_Completed must never run after synchronous timeout expiry");
   });
 });

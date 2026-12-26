@@ -4,12 +4,18 @@ title: Examples
 
 # Examples
 
-Runnable TypeScript examples built on `@node-ctypes/windows`, grouped by domain (`win32/`, `winrt/`, `winui3/`). Every example keeps its generated bindings in a local `generated/` subfolder and runs directly with Node.js 24+:
+Runnable TypeScript examples built on `@node-ctypes/windows`, grouped by domain (`win32/`, `winrt/`, `winui3/`). Every example keeps its generated bindings in a local `generated/` subfolder (auto-discovered directly from source imports via `node-windows generate --scan`) and runs directly with Node.js 24+:
 
 ```sh
 npm run build
 npx node-windows fetch-win32      # one-time download for examples/win32/*
-npm run examples:gen              # regenerate all examples (or pass `win32`, `winrt`, `winui3`, or `<group>/<name>`)
+npm run examples:gen              # scan & regenerate all examples (or pass `win32`, `winrt`, `winui3`, or `<group>/<name>`)
+```
+
+You can also scan and generate any single example directly with zero namespace lists:
+
+```sh
+npx node-windows generate --scan examples/winui3/hello --winapp
 ```
 
 ## Win32 (P/Invoke & COM via `Windows.Win32.winmd`)

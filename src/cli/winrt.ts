@@ -1,6 +1,5 @@
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { generateNamespaceModule } from "../winrt/codegen.ts";
+import { resolve } from "node:path";
+import { writeNamespaceModules } from "../winrt/codegen.ts";
 import { defaultWinMdPaths, WinMdStore } from "../winrt/metadata.ts";
 import { bootstrapWindowsAppRuntime } from "../winrt/runtime/bootstrap.ts";
 
@@ -30,14 +29,47 @@ export function parseOnly(onlyArgs: readonly string[] | undefined): Record<strin
   return includeTypes;
 }
 
+export function mergeIncludeTypes(
+  base: Readonly<Record<string, readonly string[]>>,
+  overrides: Readonly<Record<string, readonly string[]>>,
+): Record<string, string[]> {
+  const merged: Record<string, string[]> = {};
+  for (const [ns, list] of Object.entries(base)) {
+    merged[ns] = [...new Set(list)];
+  }
+  for (const [ns, list] of Object.entries(overrides)) {
+    merged[ns] = [...new Set([...(merged[ns] ?? []), ...list])];
+  }
+  return merged;
+}
+
 const SAFE_CLI_NAMESPACE_RE = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$/;
 
-export async function runWinRTCommand(command: string, targets: readonly string[], options: WinRTCliOptions, emitJavaScript: (directory: string, files: readonly string[], specifier: string) => Promise<string[]>, usage: string): Promise<number> {
+export function needsWinAppSdk(namespaces: readonly string[]): boolean {
+  return namespaces.some((ns) => ns.startsWith("Microsoft.UI.") || ns.startsWith("Microsoft.Windows."));
+}
+
+export async function runWinRTCommand(
+  command: string,
+  targets: readonly string[],
+  options: WinRTCliOptions,
+  emitJavaScript: (directory: string, files: readonly string[], specifier: string) => Promise<string[]>,
+  usage: string,
+  premergedIncludeTypes?: Readonly<Record<string, readonly string[]>>,
+): Promise<number> {
   let winAppRuntime: (Disposable & { readonly packagePath: string }) | null = null;
   const winmdPaths = options.winmd ? [...options.winmd, ...defaultWinMdPaths()] : defaultWinMdPaths();
+  const autoWinApp = !options.winapp && !options.winmd && process.platform === "win32" && needsWinAppSdk(targets);
   if (options.winapp) {
     winAppRuntime = bootstrapWindowsAppRuntime();
     if (winAppRuntime.packagePath) winmdPaths.push(winAppRuntime.packagePath);
+  } else if (autoWinApp) {
+    try {
+      winAppRuntime = bootstrapWindowsAppRuntime();
+      if (winAppRuntime.packagePath) winmdPaths.push(winAppRuntime.packagePath);
+    } catch {
+      // Degrade gracefully when Windows App Runtime is not installed.
+    }
   }
 
   try {
@@ -102,21 +134,13 @@ export async function runWinRTCommand(command: string, targets: readonly string[
           throw new Error(`Invalid WinRT namespace identifier: ${JSON.stringify(ns)}`);
         }
       }
-      const includeTypes = parseOnly(options.only);
+      const onlyMap = parseOnly(options.only);
+      const includeTypes = premergedIncludeTypes ? mergeIncludeTypes(premergedIncludeTypes, onlyMap) : onlyMap;
       const directory = resolve(options.out ?? ".");
-      mkdirSync(directory, { recursive: true });
-      const siblingNamespaces = new Set(targets);
-      const tsFiles: string[] = [];
-      for (const ns of targets) {
-        const code = generateNamespaceModule(store, ns, {
-          importFrom: options.import,
-          siblingNamespaces,
-          includeTypes: Object.keys(includeTypes).length > 0 ? includeTypes : undefined,
-        });
-        const filePath = join(directory, `${ns}.ts`);
-        writeFileSync(filePath, code, "utf8");
-        tsFiles.push(filePath);
-      }
+      const tsFiles = writeNamespaceModules(store, targets, directory, {
+        importFrom: options.import,
+        includeTypes: Object.keys(includeTypes).length > 0 ? includeTypes : undefined,
+      });
       const written = options.js ? await emitJavaScript(directory, tsFiles, options.import ?? "@node-ctypes/windows") : tsFiles;
       for (const path of written) console.log(path);
       return 0;

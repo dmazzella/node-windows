@@ -19,7 +19,7 @@ Pass `{ signal, timeoutMs }` (`WinRTAsyncCallOptions`) directly as the trailing 
 
 ## Events and WinRT delegates
 
-Generated runtime classes emit ergonomic, **typed** `on<Event>((sender, args) => ...)` methods for `TypedEventHandler<TSender, TArgs>`, `EventHandler<T>`, and custom 0/1/2-arg WinRT delegates:
+Generated runtime classes emit ergonomic, **typed** `on<Event>((sender, args) => ...)` methods for `TypedEventHandler<TSender, TArgs>`, `EventHandler<T>`, and custom WinRT delegates of any arity:
 
 ```typescript
 using watcher = new BluetoothLEAdvertisementWatcher();
@@ -33,7 +33,7 @@ using subscription = watcher.onReceived((_sender, args) => {
 - `sender` and `args` are automatically wrapped in their projected `WinRTObject` subclasses as borrowed references and released automatically after the callback returns (use `.as(Class)` to retain an owned reference beyond the callback).
 - Delegates are free-threaded (`IAgileObject`) and cached per IID so repeated subscriptions do not rebuild vtables.
 - `on<Event>()` releases its temporary initial COM pointer immediately after `add_<Event>` succeeds — the WinRT event source holds the COM reference and keeps the JS delegate alive automatically until either `subscription.remove()` / `using` unsubscribes or the native control/source is destroyed. For fire-and-forget UI handlers on non-`IClosable` XAML elements (such as `Button.onClick`), you do not need to retain the temporary JS control wrapper once subscribed; if you later want to call `subscription.remove()` explicitly (or if the source implements `IClosable`, where `using` calls `Close()`), keep the source wrapper alive until unsubscribing.
-- Methods taking a WinRT delegate parameter directly (such as `Application.start(callback)`) accept a plain JavaScript function directly, automatically wrapped via `createWinRTDelegate` / `createDelegateHandler`.
+- Methods taking a WinRT delegate parameter directly — both void callbacks (`Application.start(callback)`, `ThreadPool.runAsync(handler)`) and **value-returning delegates** (`CreateDefaultValueCallback`, predicates, string/scalar/struct/interface/boxed returns) — accept a plain JavaScript function directly, automatically wrapped via `createWinRTDelegate(..., { propagateErrorAsHresult: true })` and `writeWinRTOutPointer()`. Legacy `createTypedEventHandler` and `createDelegateHandler` remain available as `@deprecated` wrappers over `createWinRTDelegate`.
 
 ## Collections, nullable values and byte arrays
 
@@ -62,6 +62,7 @@ console.log(unboxValue(boxed)); // "Click me"
 Every projected WinRT runtime class extends `WinRTObject`, which implements `Disposable`:
 
 - `using obj = ...` (or `obj.dispose()`) calls `IClosable::Close()` when supported (via zero-exception `tryQueryInterface(IClosable)`), then releases the COM reference.
+- `obj instanceof TargetClass` works out-of-the-box via `WinRTObject[Symbol.hasInstance]` (`isWinRTInstanceOf`): checks both intra- and cross-namespace JS prototype chains, `ancestorClassNames` across separately generated projections, and `QueryInterface(TargetClass.defaultInterface)` for raw `WinRTObject.fromAddress(...)` instances.
 - `obj.as(SubClass)` / `obj.tryAs(SubClass)` perform typed `QueryInterface` casts (for example casting `FrameworkElement.findName("MySlider")` to `Slider`).
 - `obj.asWeak()` / `obj.tryAsWeak()` obtain a `Disposable` `WinRTWeakRef<T>` via `IWeakReferenceSource`: call `weak.resolve()` (or `weak.resolveAs(SubClass)`) to obtain a strong reference while the target is still alive, or `null` once its reference count has reached zero.
 - `obj.getRuntimeClassName()` calls `IInspectable::GetRuntimeClassName`.

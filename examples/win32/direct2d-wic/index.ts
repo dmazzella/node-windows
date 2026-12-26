@@ -10,7 +10,7 @@
  *
  * Generate projections once:
  *   npx node-windows fetch-win32
- *   npm run examples:gen -- win32/direct2d-wic
+ *   npx node-windows generate --scan examples/win32/direct2d-wic
  *
  * Run:
  *   node examples/win32/direct2d-wic/index.ts
@@ -32,10 +32,9 @@ const width = 480;
 const height = 270;
 
 // 1. Create ID2D1Factory via generated P/Invoke
-const factoryPtrBuf = Buffer.alloc(ctypes.sizeof(ctypes.c_void_p));
-comtypes.checkHRESULT(D2D1CreateFactory(D2D1_FACTORY_TYPE.D2D1_FACTORY_TYPE_SINGLE_THREADED, ID2D1Factory.iid, null, factoryPtrBuf), "D2D1CreateFactory");
-const rawFactory = ctypes.sizeof(ctypes.c_void_p) === 8 ? factoryPtrBuf.readBigUInt64LE(0) : BigInt(factoryPtrBuf.readUInt32LE(0));
-using factory = comtypes.COMPointer.fromAddress(rawFactory, ID2D1Factory);
+const factoryPtr = new ctypes.c_void_p(0n);
+comtypes.checkHRESULT(D2D1CreateFactory(D2D1_FACTORY_TYPE.D2D1_FACTORY_TYPE_SINGLE_THREADED, ID2D1Factory.iid, null, ctypes.byref(factoryPtr)), "D2D1CreateFactory");
+using factory = comtypes.COMPointer.fromAddress(factoryPtr.value!, ID2D1Factory);
 
 const [dpiX, dpiY] = await factory.GetDesktopDpi();
 console.log(`Direct2D factory ready (desktop DPI: ${dpiX}x${dpiY})`);

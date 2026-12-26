@@ -91,6 +91,7 @@ export interface WinRTClassDef {
   readonly staticInterfaces: readonly string[];
   readonly factoryInterfaces: readonly string[];
   readonly composableFactories: readonly string[];
+  readonly protectedComposableFactories: readonly string[];
   readonly hasDefaultConstructor: boolean;
   readonly isClosable: boolean;
 }
@@ -621,6 +622,7 @@ export class WinMdStore {
       const staticInterfaces: string[] = [];
       const factoryInterfaces: string[] = [];
       const composableFactories: string[] = [];
+      const protectedComposableFactories: string[] = [];
       let hasDefaultConstructor = false;
 
       for (const attr of attrs) {
@@ -647,8 +649,12 @@ export class WinMdStore {
           }
         } else if (attrName === "Windows.Foundation.Metadata.ComposableAttribute") {
           const parsed = parseComposableAttr(attr.value);
-          if (parsed && parsed.isPublic && !composableFactories.includes(parsed.factoryName)) {
-            composableFactories.push(parsed.factoryName);
+          if (parsed) {
+            if (parsed.isPublic) {
+              if (!composableFactories.includes(parsed.factoryName)) composableFactories.push(parsed.factoryName);
+            } else if (!protectedComposableFactories.includes(parsed.factoryName)) {
+              protectedComposableFactories.push(parsed.factoryName);
+            }
           }
         }
       }
@@ -728,6 +734,7 @@ export class WinMdStore {
           staticInterfaces,
           factoryInterfaces,
           composableFactories,
+          protectedComposableFactories,
           hasDefaultConstructor,
           isClosable,
         };

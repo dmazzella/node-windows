@@ -60,7 +60,7 @@ export {
   wrapMap,
   wrapVector,
 } from "./runtime/async.ts";
-export type { AwaitAsyncOptions, WinRTAsyncCallOptions, WrapCollectionOptions } from "./runtime/async.ts";
+export type { AwaitAsyncOptions, CreateWinRTDelegateOptions, WinRTAsyncCallOptions, WrapCollectionOptions } from "./runtime/async.ts";
 
 export { composeWinRTClass, createWinRTAggregate, prepareWinRTSubclass } from "./runtime/aggregate.ts";
 export type { ComposableWinRTClass, ComposedWinRTInstance, PreparedWinRTSubclass, WinRTAggregate, WinRTAggregateOptions, WinRTDelegateSpec, WinRTOverrideBinding, WinRTOverrideSpec, WinRTSubclassOptions } from "./runtime/aggregate.ts";
@@ -80,7 +80,19 @@ export {
 } from "./runtime/bootstrap.ts";
 export type { WindowsAppRuntimeBootstrapOptions, WindowsAppRuntimeHandle, WindowsAppSdkInitOptions } from "./runtime/bootstrap.ts";
 
-export { borrowWinRTInterface, queryWinRTArgPointer, unwrapWinRTPointer, WinRTObject, WinRTStruct, WinRTWeakRef } from "./runtime/object.ts";
+export {
+  borrowOverrideBaseInterface,
+  borrowWinRTInterface,
+  flushProjectedBases,
+  isWinRTInstanceOf,
+  queryWinRTArgPointer,
+  resolveProjectedBase,
+  unwrapWinRTPointer,
+  WinRTObject,
+  WinRTStruct,
+  WinRTWeakRef,
+  writeWinRTOutPointer,
+} from "./runtime/object.ts";
 export type { MarshalledWinRTPointer } from "./runtime/object.ts";
 
 export { implementWinRT, TrustLevel } from "./runtime/implement.ts";

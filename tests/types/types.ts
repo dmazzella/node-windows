@@ -1,5 +1,6 @@
 import type {
   AwaitAsyncOptions,
+  CreateWinRTDelegateOptions,
   FetchWin32MetadataOptions,
   GenerateOptions,
   GenerateWin32Options,
@@ -7,6 +8,8 @@ import type {
   ImplementWinRTOptions,
   MarshalReferenceOptions,
   PropertyTypeValue,
+  ScannedProjectImports,
+  ScanProjectOptions,
   StaExecutor,
   StaExecutorOptions,
   TrustLevelValue,
@@ -31,6 +34,7 @@ import type {
 } from "../../dist/index.js";
 import {
   asyncOperationPiid,
+  borrowOverrideBaseInterface,
   borrowWinRTInterface,
   boxChar16,
   boxCustomReference,
@@ -42,11 +46,13 @@ import {
   defaultWin32Arch,
   defaultWin32WinMdPath,
   fetchWin32Metadata,
+  flushProjectedBases,
   generateNamespaceModule,
   generateWin32NamespaceModule,
   getPropertyType,
   implementCOM,
   implementWinRT,
+  isWinRTInstanceOf,
   iterateIterable,
   iterateMapView,
   iterateVectorView,
@@ -56,6 +62,8 @@ import {
   marshalReferenceArg,
   PropertyType,
   referencePiid,
+  resolveProjectedBase,
+  scanProjectImports,
   TrustLevel,
   typedEventHandlerPiid,
   unboxValue,
@@ -63,11 +71,13 @@ import {
   unwrapWin32OutAnsiString,
   unwrapWin32WideString,
   vectorPiid,
+  version,
   Win32Structure,
   Win32Union,
   WinRTStruct,
   wrapMap,
   wrapVector,
+  writeWinRTOutPointer,
 } from "../../dist/index.js";
 import type {
   ConstantRow,
@@ -90,6 +100,13 @@ import type { FieldRow as MetaFieldRow, TableIdValue as MetaTableIdValue } from 
 import { Ecma335File, TableId } from "../../dist/ecma335/index.js";
 import { loadWin32Dll, unwrapWin32Pointer } from "../../dist/win32/index.js";
 import { WinRTObject as WinRTObjectSub } from "../../dist/winrt/index.js";
+import {
+  generateNamespaceModule as genWinRTFromSub,
+  generateWin32NamespaceModule as genWin32FromSub,
+  scanProjectImports as scanFromSub,
+  type ScannedProjectImports as ScannedFromSub,
+  type ScanProjectOptions as ScanOptsFromSub,
+} from "../../dist/codegen/index.js";
 
 export function typeCheck(store: WinMdStore, win32: Win32MdStore, obj: WinRTObject, opts: GenerateOptions, w32Opts: GenerateWin32Options): string {
   const _a: string = computePiid("b1");
@@ -146,7 +163,33 @@ export function typeCheck(store: WinMdStore, win32: Win32MdStore, obj: WinRTObje
     TypeRefRow?,
     TypeSpecRow?,
   ] = [];
+  const _ver: string = version;
+  const _delOpts: CreateWinRTDelegateOptions = { propagateErrorAsHresult: true };
+  const _genOptsTrans: GenerateOptions = { transitiveSignatures: true };
+  const _w32OptsTrans: GenerateWin32Options = { transitiveSignatures: true };
+  const _scanOpts: ScanProjectOptions = { allowCustomNamespaces: false };
+  const _scanOptsSub: ScanOptsFromSub = _scanOpts;
+  const _scanned: ScannedProjectImports | null = null;
+  const _scannedSub: ScannedFromSub | null = _scanned;
+  const _isInst: boolean = isWinRTInstanceOf(obj, WinRTObjectSub);
+  flushProjectedBases();
   void [
+    _ver,
+    _delOpts,
+    _genOptsTrans,
+    _w32OptsTrans,
+    _scanOpts,
+    _scanOptsSub,
+    _scanned,
+    _scannedSub,
+    _isInst,
+    borrowOverrideBaseInterface,
+    resolveProjectedBase,
+    scanProjectImports,
+    scanFromSub,
+    genWinRTFromSub,
+    genWin32FromSub,
+    writeWinRTOutPointer,
     _mRefOpts,
     _metaTid,
     _ecmaRows,

@@ -1,6 +1,6 @@
 {
   "name": "@node-ctypes/windows",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Typed Windows (Win32, COM, WinRT & Windows App SDK) projections and .winmd TypeScript code generator for Node.js powered by @node-ctypes/comtypes and node-ctypes",
   "author": "Damiano Mazzella",
   "license": "MIT",
@@ -21,27 +21,33 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
     },
     "./win32": {
       "types": "./dist/win32/index.d.ts",
-      "import": "./dist/win32/index.js"
+      "import": "./dist/win32/index.js",
+      "default": "./dist/win32/index.js"
     },
     "./winrt": {
       "types": "./dist/winrt/index.d.ts",
-      "import": "./dist/winrt/index.js"
+      "import": "./dist/winrt/index.js",
+      "default": "./dist/winrt/index.js"
     },
     "./ecma335": {
       "types": "./dist/ecma335/index.d.ts",
-      "import": "./dist/ecma335/index.js"
+      "import": "./dist/ecma335/index.js",
+      "default": "./dist/ecma335/index.js"
     },
     "./metadata": {
       "types": "./dist/metadata/index.d.ts",
-      "import": "./dist/metadata/index.js"
+      "import": "./dist/metadata/index.js",
+      "default": "./dist/metadata/index.js"
     },
     "./codegen": {
       "types": "./dist/codegen/index.d.ts",
-      "import": "./dist/codegen/index.js"
+      "import": "./dist/codegen/index.js",
+      "default": "./dist/codegen/index.js"
     },
     "./package.json": "./package.json"
   },

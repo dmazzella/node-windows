@@ -36,27 +36,41 @@ npx node-windows search ContentDialog --winapp
 npx node-windows search LoadLibraryExW FreeLibrary --win32
 ```
 
-## Tree-shaking large namespaces
+## Zero-config project scanning (`--scan`) and smart tree-shaking (`--only`)
 
-Large namespaces such as `Microsoft.UI.Xaml.Controls` contain hundreds of classes. Use `--only <Namespace:Type1,Type2,...>` (repeatable in CLI, or `includeTypes` in `GenerateOptions`) to emit only the classes and interfaces you actually need — all required base, static, factory and composable interfaces are retained automatically:
+Instead of maintaining namespace and `--only` symbol lists by hand, pass `--scan <dir>` (repeatable, or call `scanProjectImports(dirs)` programmatically) to automatically discover every WinRT and Win32 namespace, symbol, and relative output directory imported across your `.ts`/`.js` files (skipping comments, strings, regex literals, `node_modules`, and previously generated files):
+
+```sh
+npx node-windows generate --scan src --winapp
+```
+
+You can also pass `--only <Namespace:Type1,Type2,...>` explicitly (`includeTypes` in `GenerateOptions`). By default (`transitiveSignatures: true`), `--only` and `--scan` automatically retain:
+
+- All intra- and cross-namespace base classes across `siblingNamespaces` (so `Button` retains `ButtonBase -> ContentControl -> Control -> FrameworkElement -> UIElement -> DependencyObject`), and
+- Depth-1 method, property, and event signature types (so requesting `StackPanel` or `ContentDialog` automatically types `panel.children` as `UIElementCollection | null` and `dlg.onPrimaryButtonClick` with `ContentDialogButtonClickEventArgs | null` instead of `WinRTObject`).
+
+Pass `{ transitiveSignatures: false }` in `GenerateOptions` when you want strict zero-expansion minimal allowlists.
 
 ```sh
 npx node-windows generate Microsoft.UI.Xaml Microsoft.UI.Xaml.Controls \
   --winapp \
-  --only Microsoft.UI.Xaml:Application,Window,UIElement,FrameworkElement \
-  --only Microsoft.UI.Xaml.Controls:Button,TextBlock,Slider \
+  --only Microsoft.UI.Xaml:Application,Window \
+  --only Microsoft.UI.Xaml.Controls:StackPanel,Button,TextBlock,Slider \
   --out src/winrt
 ```
 
+All generated TypeScript modules (WinRT and Win32) are 100% `--isolatedDeclarations` and `--noUnusedLocals` compliant, enabling single-pass `--js` (`.js` + `.d.ts`) emission in milliseconds via `ts.transpileDeclaration` without requiring `@types/node`.
+
 ## Generated TypeScript mappings
 
-| WinRT construct                                       | Generated TypeScript                                                                                                                                                                               |
-| ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `enum`                                                | Tree-shakeable (`/* @__PURE__ */`) frozen const object + union type                                                                                                                                |
-| `struct`                                              | `WinRTStruct` (`node-ctypes` `Structure` subclass with `keptObjects`-backed `HSTRING` lifetime pinning) + `FooFields` plain-object interface                                                        |
-| `interface`                                           | Tree-shakeable (`/* @__PURE__ */`) `COMInterface` declaration extending `IInspectable` with exact WinRT ABI `STDMETHOD`s                                                                           |
-| `runtimeclass`                                        | Intra-namespace TS class hierarchy (`class Button extends ContentControl extends Control`) with `new MyClass()` / `create()`, static factories, getters/setters/methods, and `on<Event>(...)`      |
-| `[Composable(IFactory, Public)]`                      | Direct ES6 subclassing (`class MyApp extends Application { override onLaunched() { ... } }`), `new MyClass()`, plus static `create(...)` and `createComposed(outer, ...)`                          |
+| WinRT construct                                          | Generated TypeScript                                                                                                                                                                                                                     |
+| -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `enum`                                                   | Tree-shakeable (`/* @__PURE__ */`) frozen const object + union type (or zero-runtime-cost union `type` when inlined internally)                                                                                                          |
+| `struct`                                                 | `WinRTStruct` (`node-ctypes` `Structure` subclass with `keptObjects`-backed `HSTRING` lifetime pinning) + `FooFields` plain-object interface                                                                                             |
+| `interface`                                              | Tree-shakeable (`/* @__PURE__ */`) `COMInterface` declaration extending `IInspectable` with explicit `InterfaceDef<...$Methods, ...$SyncMethods>` annotations                                                                            |
+| `runtimeclass`                                           | Intra- and cross-namespace TS class hierarchy (`Button -> ButtonBase -> ContentControl -> Control -> FrameworkElement -> UIElement -> DependencyObject`, cycle-safe via `resolveProjectedBase`) + `[Symbol.hasInstance]` (`instanceof`)  |
+| `[Composable(IFactory, Public \| Protected)]`            | Direct ES6 subclassing (`class MyApp extends Application`, `class CustomPanel extends Panel`), `createComposed(outer, ...)`, and typed void + value-returning `[Overridable]` hooks (`measureOverride`, `super.measureOverride`, `on<Event>Override`) |
+| Delegates (void & value-returning)                       | Arbitrary-arity typed JS callbacks (`(sender, args) => void`, `() => WinRTBoxableInput`, predicates, struct/scalar/interface returns) wrapped in agile COM delegates via `createWinRTDelegate`                                           |
 | `IAsyncAction` / `IAsyncOperation<T>` / `*Progress`   | `Promise<void>` / `Promise<T>` via free-threaded `CompletedHandler`, with optional trailing `options?: WinRTAsyncCallOptions` (`{ timeoutMs, signal }`)                                            |
 | `Object` (`IInspectable*`)                            | Getter returns `WinRTObject \| null`; setter/parameters accept `WinRTBoxableInput` (auto-boxes `string`, `boolean`, `number`, `Date`, `GUID`)                                                      |
 | `IReference<T>`                                       | Getter returns `T \| null`; setter/parameters auto-box `T \| null` (primitives, `DateTime`, `TimeSpan`, custom enums & structs)                                                                    |

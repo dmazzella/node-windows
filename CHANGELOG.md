@@ -5,6 +5,44 @@ All notable changes to `@node-ctypes/windows` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-26
+
+### Added
+
+- **Cross-namespace WinRT / WinUI 3 class inheritance & `[Symbol.hasInstance]` (`instanceof`)**:
+  - Generated WinRT runtime classes now extend their nearest projected base class across sibling namespaces (e.g. `Button extends ButtonBase extends ContentControl extends Control extends FrameworkElement extends UIElement extends DependencyObject`), cutting duplicate inherited member code across WinUI 3 projections by ~60% while remaining 100% immune to circular ESM Temporal Dead Zone (`ReferenceError`) via `resolveProjectedBase()` and `flushProjectedBases()`.
+  - Added `WinRTObject[Symbol.hasInstance]`, `isWinRTInstanceOf()`, and `static readonly ancestorClassNames` on projected classes so `obj instanceof TargetClass` works across intra- and cross-namespace prototype chains, separately generated projections, and raw `WinRTObject.fromAddress(...)` wrappers (via `defaultInterface` `QueryInterface` probe).
+- **Protected `[Composable]` WinRT base classes, value-returning `[Overridable]` virtual methods & `super` base calls**:
+  - Extracted `CompositionType.Protected` factories (`WinRTClassDef.protectedComposableFactories`) so protected composable base classes (such as WinUI 3 `Panel`, `Control`, `FrameworkElement`, `UIElement`, and `Selector`) expose `static createComposed(...)` and support direct TypeScript ES6 subclassing (`class CustomPanel extends Panel`) while throwing `TypeError` on direct `new Panel()` instantiation.
+  - Generated `[Overridable]` virtual hooks now support non-void return values (`measureOverride`, `arrangeOverride`, `onCreateAutomationPeer`, `goToElementStateCore`, etc.) and delegate `super.<method>(...)` calls directly to the aggregated `innerUnknown` via `borrowOverrideBaseInterface()` and `WinRTAggregate.innerUnknown`.
+  - Disambiguated `[Overridable]` virtual hooks whose names collide with public instance events or members (such as WinUI 3 `IControlOverrides::OnKeyDown` vs `UIElement.onKeyDown`) as `on<Event>Override` (`onKeyDownOverride`), preserving all public `UIElement` input/focus event subscriptions on `Control` subclasses.
+- **Value-returning & arbitrary-arity WinRT delegates**:
+  - Extended WinRT delegate codegen and `createWinRTDelegate()` (`CreateWinRTDelegateOptions`, `writeWinRTOutPointer()`) to support arbitrary parameter counts and non-void `[out, retval]` return types (`CreateDefaultValueCallback`, predicates, scalars, `HSTRING`, `GUID`, structs, `WinRTStruct`, boxed `Object`, `IReference<T>`, and projected classes/interfaces) with `E_POINTER` validation and `{ propagateErrorAsHresult: true }` `HRESULT` error translation.
+- **Zero-config project import scanner (`node-windows generate --scan` & `scanProjectImports`)**:
+  - Added comment-, string-, template-, and regex-literal-aware TypeScript/JavaScript import scanner `scanProjectImports()` (`ScannedProjectImports`, `ScanProjectOptions`, exported from `@node-ctypes/windows` and `@node-ctypes/windows/codegen`) and CLI flags `--scan <dir>` / `--win32-out <dir>` to automatically discover all imported WinRT and Win32 namespaces, symbols (including `*Fields` / `*Methods` companion types and `import * as ns` member accesses), and target directories directly from project source files.
+- **Smart transitive `--only` (`transitiveSignatures`), cross-namespace interface inlining & Win32 sibling deduplication**:
+  - WinRT `includeTypes` / `--only` now defaults to `transitiveSignatures: true`, automatically retaining cross-namespace base classes in `siblingNamespaces`, fixed-point covariant output/event-arg chains (`OcrEngine -> OcrResult -> OcrLine -> OcrWord`, `BluetoothLEAdvertisementWatcher -> ... -> BluetoothLEAdvertisement`), and depth-1 input signature types (`UIElementCollection`, `ContentDialogButtonClickEventArgs`), while inlining external non-sibling `COMInterface`s (`IButtonBase`, `IRangeBase`, `IFrameworkElementOverrides`) so standalone/scanned single-namespace modules always expose inherited members (`Button.onClick`, `Slider.value`, `Panel.measureOverride`).
+  - Win32 `writeWin32NamespaceModules` / `generateWin32NamespaceModule` now automatically retains transitive `[Out]` COM interfaces within generated namespaces (`IUIAutomation -> IUIAutomationElement`, `ID2D1Factory -> ID2D1RenderTarget`, `IWICImagingFactory -> IWICBitmap`) and promotes shared cross-namespace structs, enums, typedefs, and base COM interfaces into filtered sibling modules (`RECT` and `HWND` exported once from `Windows.Win32.Foundation`).
+- **Fast `--isolatedDeclarations` TypeScript output & single-pass `--js` emitter**:
+  - Annotated all generated WinRT and Win32 exports (`COMInterface`, enums, constants, `WINFUNCTYPE`/`CFUNCTYPE` delegates, struct statics) for full TypeScript `--isolatedDeclarations` and `--noUnusedLocals` compliance (emitting type-only `import type * as` for type-only sibling imports and zero-runtime-cost `type` unions for internal inlined enums).
+  - Upgraded `node-windows generate --js` to emit `.js` + `.d.ts` in a single fast pass via `ts.transpileModule` + `ts.transpileDeclaration` without `ts.createProgram` full-project typechecking or requiring `@types/node`.
+- **Node.js 24+ CommonJS `require(esm)` parity & `version` export**:
+  - Added `"default"` export conditions across all package subpaths in `package.json` and exported `version = "0.3.0"` from `@node-ctypes/windows`.
+  - Extended `defaultWin32WinMdPath()` to also check `NODE_WINDOWS_WIN32_WINMD` and workspace-local `.cache/winmd/<ver>/Windows.Win32.winmd`.
+
+### Deprecated
+
+- Unified `createTypedEventHandler()` and `createDelegateHandler()` onto `createWinRTDelegate()` and marked both `@deprecated` in favor of `createWinRTDelegate()`.
+
+### Fixed
+
+- **Win32 & WinRT full-SDK ABI and codegen hardening**:
+  - Excluded non-`IUnknown` pure C++ virtual classes (`IXAudio2Voice`, `ID3DInclude`, `ID3D11ShaderReflection*`, etc.) from `COMInterface` emission and `COMPointer` wrapping (unwrapping `[Out]` pointers as raw `bigint | null` without bogus `+3` `IUnknown` slot shifts or `Release()` crashes), preserved GUID-less `IUnknown`-derived base COM vtables (`DirectShow.IVPBaseConfig` / `IVPBaseNotify` with `register: false`), and gracefully handled unloaded external `TypeRef` COM bases (`MediaFoundation.ID3D12Video*`).
+  - Added collision-free `callOn(target$, ...)` parameter naming for functions with a `target` parameter (`OpenGL.glBindTexture`), disambiguated COM method parameters shadowing `typeof <Interface>` return types (`Mmc.Node`), emitted `_align_` and `_size$` on non-union `ExplicitLayout` Win32 structs, and achieved **0** diagnostics across all 438 WinRT/WinUI 3 and all 324 Win32 namespaces under `tsc --strict --noUnusedLocals --noUnusedParameters --verbatimModuleSyntax --isolatedDeclarations`.
+  - Enabled polymorphic `instanceof` downcasts from projected base-class wrappers (`uiElement instanceof Button`) while isolating user ES6 subclasses via `Object.hasOwn`, resolved `asWeak().resolve()` on ES6 subclasses of `[Composable]` classes against the nearest projected WinRT base wrapper without re-invoking `createComposed`, and prevented runtime subclassing of sealed/non-composable WinRT classes.
+- **Leak-safe `[out, retval]` pointer writing, synchronous `timeoutMs` handling & aggregated `super` lifecycle**: `writeWinRTOutPointer()` now releases owned `COMPointer`s cleanly when `outAddr` is `0n` (`E_POINTER`) or on write failure, `awaitWinRT*` evaluates `timeoutMs` deadlines from call entry without falling through to `put_Completed` on synchronous expiry, `createWinRTAggregate` re-verifies `refCount === 0` before microtask teardown (preventing resurrection races) and stabilizes `refCount === 0` during `forwardSlotToInner` `QueryInterface` calls, and `WinRTObject.dispose()` retains `#aggregate` while external COM holders keep `innerUnknown` alive.
+- **TypeScript `TS2358` control-flow narrowing on non-union struct parameters**: widened intermediate `instanceof` fallback checks in generated WinRT struct marshaling so methods typed directly with a `Structure` parameter compile cleanly under `tsc --strict`.
+
 ## [0.2.1] - 2026-12-26
 
 ### Changed

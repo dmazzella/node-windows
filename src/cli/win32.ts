@@ -1,9 +1,8 @@
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
-import { generateWin32NamespaceModule } from "../win32/codegen.ts";
+import { resolve } from "node:path";
+import { writeWin32NamespaceModules } from "../win32/codegen.ts";
 import { fetchWin32Metadata } from "../win32/fetch.ts";
 import { defaultWin32Arch, type Win32Arch, Win32MdStore } from "../win32/metadata.ts";
-import { parseOnly } from "./winrt.ts";
+import { mergeIncludeTypes, parseOnly } from "./winrt.ts";
 
 export interface Win32CliOptions {
   readonly winmd?: readonly string[];
@@ -17,7 +16,7 @@ export interface Win32CliOptions {
   readonly js: boolean;
 }
 
-function parseArch(raw: string | undefined): Win32Arch {
+export function parseArch(raw: string | undefined): Win32Arch {
   if (!raw) return defaultWin32Arch();
   const norm = raw.toLowerCase();
   if (norm === "x64" || norm === "x86" || norm === "arm64") return norm;
@@ -34,7 +33,14 @@ export async function runFetchWin32Command(options: Win32CliOptions): Promise<nu
   return 0;
 }
 
-export async function runWin32Command(command: string, targets: readonly string[], options: Win32CliOptions, emitJavaScript: (directory: string, files: readonly string[], specifier: string) => Promise<string[]>, usage: string): Promise<number> {
+export async function runWin32Command(
+  command: string,
+  targets: readonly string[],
+  options: Win32CliOptions,
+  emitJavaScript: (directory: string, files: readonly string[], specifier: string) => Promise<string[]>,
+  usage: string,
+  premergedIncludeTypes?: Readonly<Record<string, readonly string[]>>,
+): Promise<number> {
   const arch = parseArch(options.arch);
   const store = new Win32MdStore(options.winmd?.[0], arch);
 
@@ -97,27 +103,13 @@ export async function runWin32Command(command: string, targets: readonly string[
       console.error(usage);
       return 1;
     }
-    const safeNsRe = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$/;
-    for (const ns of targets) {
-      if (!safeNsRe.test(ns)) {
-        throw new Error(`Invalid Win32 namespace identifier: ${JSON.stringify(ns)}`);
-      }
-    }
-    const includeTypes = parseOnly(options.only);
+    const onlyMap = parseOnly(options.only);
+    const includeTypes = premergedIncludeTypes ? mergeIncludeTypes(premergedIncludeTypes, onlyMap) : onlyMap;
     const directory = resolve(options.out ?? ".");
-    mkdirSync(directory, { recursive: true });
-    const siblingNamespaces = new Set(targets);
-    const tsFiles: string[] = [];
-    for (const ns of targets) {
-      const code = generateWin32NamespaceModule(store, ns, {
-        importFrom: options.import,
-        siblingNamespaces,
-        includeTypes: Object.keys(includeTypes).length > 0 ? includeTypes : undefined,
-      });
-      const filePath = join(directory, `${ns}.ts`);
-      writeFileSync(filePath, code, "utf8");
-      tsFiles.push(filePath);
-    }
+    const tsFiles = writeWin32NamespaceModules(store, targets, directory, {
+      importFrom: options.import,
+      includeTypes: Object.keys(includeTypes).length > 0 ? includeTypes : undefined,
+    });
     const written = options.js ? await emitJavaScript(directory, tsFiles, options.import ?? "@node-ctypes/windows/win32") : tsFiles;
     for (const path of written) console.log(path);
     return 0;

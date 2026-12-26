@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { byref, c_int32, c_uint32, c_uint8, c_void_p, memmove } from "node-ctypes";
-import { checkHRESULT, COMInterface, COMObject, COMPointer, HRESULT, IUnknown, S_OK, STDMETHOD, sync } from "@node-ctypes/comtypes";
+import { checkHRESULT, COMError, COMInterface, COMObject, COMPointer, E_FAIL, HRESULT, IUnknown, S_OK, STDMETHOD, sync } from "@node-ctypes/comtypes";
 import type { InterfaceDef, InterfacePointer } from "@node-ctypes/comtypes";
 import {
   AsyncStatus,
@@ -105,6 +105,8 @@ async function awaitAsyncCore<I extends InterfaceDef<any>, T>(addr: bigint, ifac
   };
 
   try {
+    const hasTimeout = timeoutMs > 0 && Number.isFinite(timeoutMs);
+    const deadline = hasTimeout ? Date.now() + timeoutMs : Infinity;
     info = op.QueryInterface(IAsyncInfo);
     if (signal?.aborted) {
       cancelBestEffort();
@@ -117,7 +119,6 @@ async function awaitAsyncCore<I extends InterfaceDef<any>, T>(addr: bigint, ifac
     let status = Number(statusBox.value);
 
     if (status === AsyncStatus.Started) {
-      const hasTimeout = timeoutMs > 0 && Number.isFinite(timeoutMs);
       if (handlerIface) {
         const HandlerClass = getCompletedHandlerClass(handlerIface);
         status = await new Promise<number>((resolve, reject) => {
@@ -150,7 +151,6 @@ async function awaitAsyncCore<I extends InterfaceDef<any>, T>(addr: bigint, ifac
               }
             : null;
           if (hasTimeout) {
-            const deadline = Date.now() + timeoutMs;
             const armTimer = () => {
               if (settled) return;
               const remaining = deadline - Date.now();
@@ -165,6 +165,7 @@ async function awaitAsyncCore<I extends InterfaceDef<any>, T>(addr: bigint, ifac
               }
             };
             armTimer();
+            if (settled) return;
           }
           if (signal && onAbort) signal.addEventListener("abort", onAbort, { once: true });
 
@@ -191,7 +192,6 @@ async function awaitAsyncCore<I extends InterfaceDef<any>, T>(addr: bigint, ifac
           }
         });
       } else {
-        const deadline = hasTimeout ? Date.now() + timeoutMs : Infinity;
         while (status === AsyncStatus.Started) {
           if (signal?.aborted) {
             cancelBestEffort();
@@ -1036,59 +1036,6 @@ export function takeCoTaskMemBytes(dataPtr: bigint, length: number): Buffer {
   }
 }
 
-const eventHandlerInterfaces = new Map<string, InterfaceDef<any>>();
-const typedEventHandlerClasses = new WeakMap<InterfaceDef<any>, new (cb: (senderAddr: bigint, argsAddr: bigint) => void) => COMObject>();
-
-/**
- * Create a free-threaded WinRT `TypedEventHandler<TSender, TArgs>` COM delegate
- * with the computed `piid`. Caller owns the returned COM pointer and must
- * release it after calling `remove_<Event>(token)`.
- */
-export function createTypedEventHandler(piid: string, callback: (senderAddr: bigint, argsAddr: bigint) => void): InterfacePointer<any> {
-  const key = piid.toUpperCase();
-  let iface = eventHandlerInterfaces.get(key);
-  if (!iface) {
-    iface = COMInterface({
-      name: `TypedEventHandler_${key.slice(1, 9)}`,
-      iid: key,
-      extends: IUnknown,
-      methods: [STDMETHOD(HRESULT, "onEvent", [c_void_p, c_void_p])],
-    });
-    eventHandlerInterfaces.set(key, iface);
-  }
-  let Delegate = typedEventHandlerClasses.get(iface);
-  if (!Delegate) {
-    const eventIface = iface;
-    Delegate = class TypedEventDelegate extends COMObject {
-      static _com_interfaces_ = [eventIface, IAgileObject];
-      static _threading_ = "free" as const;
-      readonly #callback: (senderAddr: bigint, argsAddr: bigint) => void;
-
-      constructor(cb: (senderAddr: bigint, argsAddr: bigint) => void) {
-        super();
-        this.enableFreeThreadedMarshaler();
-        this.#callback = cb;
-      }
-
-      onEvent(sender: bigint | null, args: bigint | null): number {
-        const s = sender ? BigInt(sender) : 0n;
-        const a = args ? BigInt(args) : 0n;
-        try {
-          this.#callback(s, a);
-        } catch (err) {
-          queueMicrotask(() => {
-            throw err;
-          });
-        }
-        return S_OK;
-      }
-    };
-    typedEventHandlerClasses.set(iface, Delegate);
-  }
-
-  return new Delegate(callback).QueryInterface(iface);
-}
-
 const delegateCtypeIds = new WeakMap<object, number>();
 const delegatePrimIds = new Map<unknown, number>();
 let nextDelegateCtypeId = 1;
@@ -1111,15 +1058,29 @@ function delegateArgTypeId(t: unknown): number {
   return id;
 }
 
-const winrtDelegateCache = new Map<string, { readonly iface: InterfaceDef<any>; readonly Delegate: new (cb: (...args: any[]) => void) => COMObject }>();
+export interface CreateWinRTDelegateOptions {
+  /**
+   * When `true` (used for value-returning `[out, retval]` WinRT delegates), exceptions
+   * thrown by `callback` translate directly to failure `HRESULT`s (`COMError.hresult` or `E_FAIL`)
+   * instead of rethrowing via `queueMicrotask`.
+   */
+  readonly propagateErrorAsHresult?: boolean;
+}
+
+const winrtDelegateCache = new Map<string, { readonly iface: InterfaceDef<any>; readonly Delegate: new (cb: (...args: any[]) => number | void, propHr: boolean) => COMObject }>();
 
 /**
  * Create a free-threaded WinRT delegate COM server (`[DelegateIface, IAgileObject]`)
  * with exact per-parameter FFI ABI `argTypes` (`c_uint8` for `Boolean`, `c_float`/`c_double`
  * for `XMM` floats, `c_int32`/`c_int64` for signed scalars, `GUID` / `Structure` for value structs,
- * `c_void_p` for interface/HSTRING pointers).
+ * `c_void_p` for interface/HSTRING/`[out, retval]` pointers).
  */
-export function createWinRTDelegate(iid: string, argTypes: readonly unknown[], callback: (...args: any[]) => void): InterfacePointer<any> {
+export function createWinRTDelegate(
+  iid: string,
+  argTypes: readonly unknown[],
+  callback: (...args: any[]) => number | void,
+  options?: CreateWinRTDelegateOptions,
+): InterfacePointer<any> {
   const normIid = iid.toUpperCase();
   const cacheKey = `${normIid}|${argTypes.map(delegateArgTypeId).join(",")}`;
   let entry = winrtDelegateCache.get(cacheKey);
@@ -1133,84 +1094,59 @@ export function createWinRTDelegate(iid: string, argTypes: readonly unknown[], c
     const Delegate = class WinRTTypedDelegate extends COMObject {
       static _com_interfaces_ = [iface, IAgileObject];
       static _threading_ = "free" as const;
-      readonly #callback: (...args: any[]) => void;
+      readonly #callback: (...args: any[]) => number | void;
+      readonly #propagateHr: boolean;
 
-      constructor(cb: (...args: any[]) => void) {
+      constructor(cb: (...args: any[]) => number | void, propagateHr: boolean) {
         super();
         this.enableFreeThreadedMarshaler();
         this.#callback = cb;
+        this.#propagateHr = propagateHr;
       }
 
       onEvent(...args: any[]): number {
         try {
-          this.#callback(...args);
+          const res = this.#callback(...args);
+          return typeof res === "number" ? res | 0 : S_OK;
         } catch (err) {
+          if (this.#propagateHr || err instanceof COMError) {
+            return err instanceof COMError && err.hresult < 0 ? err.hresult : E_FAIL;
+          }
           queueMicrotask(() => {
             throw err;
           });
+          return S_OK;
         }
-        return S_OK;
       }
     };
     entry = { iface, Delegate };
     winrtDelegateCache.set(cacheKey, entry);
   }
-  return new entry.Delegate(callback).QueryInterface(entry.iface);
+  return new entry.Delegate(callback, options?.propagateErrorAsHresult ?? false).QueryInterface(entry.iface);
 }
 
-const singleArgHandlerInterfaces = new Map<string, InterfaceDef<any>>();
-const singleArgHandlerClasses = new WeakMap<InterfaceDef<any>, new (cb: (...args: bigint[]) => void) => COMObject>();
+/**
+ * Create a free-threaded WinRT `TypedEventHandler<TSender, TArgs>` COM delegate.
+ * @deprecated Prefer {@link createWinRTDelegate} with explicit ABI parameter types.
+ */
+export function createTypedEventHandler(piid: string, callback: (senderAddr: bigint, argsAddr: bigint) => void): InterfacePointer<any> {
+  return createWinRTDelegate(piid, [c_void_p, c_void_p], (sender: bigint | null, args: bigint | null) => {
+    callback(sender ? BigInt(sender) : 0n, args ? BigInt(args) : 0n);
+  });
+}
 
 /**
- * Create a free-threaded WinRT `EventHandler<T>` or single-argument custom delegate
- * (`Invoke(IInspectable* sender, T args)` — note WinRT `EventHandler<T>` has 2 params `(sender, args)`,
- * whereas custom delegates with 0 or 1 param are supported via `paramCount`).
+ * Create a free-threaded WinRT 0-, 1-, or 2-pointer-argument delegate.
+ * @deprecated Prefer {@link createWinRTDelegate} with explicit ABI parameter types.
  */
 export function createDelegateHandler(iid: string, paramCount: 0 | 1 | 2, callback: (...args: bigint[]) => void): InterfacePointer<any> {
-  if (paramCount === 2) {
-    return createTypedEventHandler(iid, (a, b) => callback(a, b));
-  }
-  const key = `${iid.toUpperCase()}:${paramCount}`;
-  let iface = singleArgHandlerInterfaces.get(key);
-  if (!iface) {
-    const argTypes = paramCount === 1 ? [c_void_p] : [];
-    iface = COMInterface({
-      name: `WinRTDelegate_${iid.slice(1, 9)}_${paramCount}`,
-      iid: iid.toUpperCase(),
-      extends: IUnknown,
-      methods: [STDMETHOD(HRESULT, "onEvent", argTypes)],
+  if (paramCount === 2) return createTypedEventHandler(iid, (a, b) => callback(a, b));
+  if (paramCount === 1) {
+    return createWinRTDelegate(iid, [c_void_p], (a: bigint | null) => {
+      callback(a ? BigInt(a) : 0n);
     });
-    singleArgHandlerInterfaces.set(key, iface);
   }
-  let Delegate = singleArgHandlerClasses.get(iface);
-  if (!Delegate) {
-    const delegateIface = iface;
-    const hasArg = paramCount === 1;
-    Delegate = class SingleArgDelegate extends COMObject {
-      static _com_interfaces_ = [delegateIface, IAgileObject];
-      static _threading_ = "free" as const;
-      readonly #callback: (...args: bigint[]) => void;
-
-      constructor(cb: (...args: bigint[]) => void) {
-        super();
-        this.enableFreeThreadedMarshaler();
-        this.#callback = cb;
-      }
-
-      onEvent(a?: bigint | null): number {
-        try {
-          if (hasArg) this.#callback(a ? BigInt(a) : 0n);
-          else this.#callback();
-        } catch (err) {
-          queueMicrotask(() => {
-            throw err;
-          });
-        }
-        return S_OK;
-      }
-    };
-    singleArgHandlerClasses.set(iface, Delegate);
-  }
-
-  return new Delegate(callback).QueryInterface(iface);
+  return createWinRTDelegate(iid, [], () => {
+    callback();
+  });
 }

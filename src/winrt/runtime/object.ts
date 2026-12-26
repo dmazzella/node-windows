@@ -1,9 +1,10 @@
 import { addressof, c_void_p, cast, memmove, readValue, sizeof, Structure, writeValue } from "node-ctypes";
-import { COMInterface, COMPointer, IUnknown, IWeakReference, IWeakReferenceSource, resolveWeakReference, sync } from "@node-ctypes/comtypes";
+import { COMError, COMInterface, COMPointer, E_POINTER, IUnknown, IWeakReference, IWeakReferenceSource, resolveWeakReference, sync } from "@node-ctypes/comtypes";
 import type { InterfaceDef, InterfacePointer } from "@node-ctypes/comtypes";
 import { createHString, deleteHString, duplicateHString, getRuntimeClassName, IInspectable, readHString, tryClose } from "./native.ts";
 
 export const ATTACH_WINRT_AGGREGATE = Symbol("node-windows.attachAggregate");
+export const BORROW_WINRT_INNER = Symbol("node-windows.borrowInner");
 
 /**
  * Weak reference to a projected WinRT object (`IWeakReference`).
@@ -56,6 +57,19 @@ export class WinRTWeakRef<T extends WinRTObject = WinRTObject> implements Dispos
   [Symbol.dispose](): void {
     this.dispose();
   }
+}
+
+function resolveProjectedWrapperCtor(
+  instance: WinRTObject,
+): (new (pointer: COMPointer) => WinRTObject) & { readonly defaultInterface?: InterfaceDef<any> } {
+  let cur: unknown = instance.constructor;
+  while (typeof cur === "function" && cur !== WinRTObject && cur !== Function.prototype) {
+    if (Object.hasOwn(cur, "defaultInterface")) {
+      return cur as (new (pointer: COMPointer) => WinRTObject) & { readonly defaultInterface?: InterfaceDef<any> };
+    }
+    cur = Object.getPrototypeOf(cur);
+  }
+  return WinRTObject;
 }
 
 /**
@@ -117,14 +131,17 @@ export class WinRTObject implements Disposable {
    * Obtain a weak reference (`IWeakReferenceSource::GetWeakReference`) to this
    * WinRT object. Throws `COMError` (`E_NOINTERFACE`) if the object does not
    * support weak references.
+   *
+   * Note: When called on a user ES6 subclass of a `[Composable]` WinRT class,
+   * `resolve()` constructs a new owned wrapper of the nearest projected WinRT base class.
    */
   asWeak(): WinRTWeakRef<this> {
     using source = this.raw.QueryInterface(IWeakReferenceSource);
     const weak = sync(source).GetWeakReference();
     if (!weak) throw new Error("IWeakReferenceSource::GetWeakReference returned NULL");
-    const ctor = this.constructor as new (pointer: COMPointer) => this;
-    const defaultIface = (this.constructor as { readonly defaultInterface?: InterfaceDef<any> }).defaultInterface ?? this.raw.interface;
-    return new WinRTWeakRef<this>(weak, ctor, defaultIface);
+    const ctor = resolveProjectedWrapperCtor(this);
+    const defaultIface = ctor.defaultInterface ?? this.raw.interface;
+    return new WinRTWeakRef<this>(weak, ctor as new (pointer: COMPointer) => this, defaultIface);
   }
 
   /** Like {@link asWeak}, returning `null` if the object does not implement `IWeakReferenceSource`. */
@@ -134,9 +151,9 @@ export class WinRTObject implements Disposable {
     using owned = source;
     const weak = sync(owned).GetWeakReference();
     if (!weak) return null;
-    const ctor = this.constructor as new (pointer: COMPointer) => this;
-    const defaultIface = (this.constructor as { readonly defaultInterface?: InterfaceDef<any> }).defaultInterface ?? this.raw.interface;
-    return new WinRTWeakRef<this>(weak, ctor, defaultIface);
+    const ctor = resolveProjectedWrapperCtor(this);
+    const defaultIface = ctor.defaultInterface ?? this.raw.interface;
+    return new WinRTWeakRef<this>(weak, ctor as new (pointer: COMPointer) => this, defaultIface);
   }
 
   /** Return the concrete WinRT runtime class name (`IInspectable::GetRuntimeClassName`). */
@@ -146,8 +163,7 @@ export class WinRTObject implements Disposable {
 
   /** Close (`IClosable::Close` when supported), release the COM reference, and dispose any attached COM aggregate when no external COM refs remain. */
   dispose(): void {
-    const agg = this.#aggregate as (Disposable & { beginWrapperDispose?: () => void; endWrapperDispose?: () => void }) | null;
-    this.#aggregate = null;
+    const agg = this.#aggregate as (Disposable & { readonly innerUnknown?: COMPointer | null; beginWrapperDispose?: () => void; endWrapperDispose?: () => void }) | null;
     agg?.beginWrapperDispose?.();
     try {
       if (!this.raw.released) {
@@ -161,6 +177,9 @@ export class WinRTObject implements Disposable {
         } else {
           agg[Symbol.dispose]();
         }
+        if (!agg.innerUnknown) {
+          this.#aggregate = null;
+        }
       }
     }
   }
@@ -172,6 +191,159 @@ export class WinRTObject implements Disposable {
   /** @internal Attach an outer COM aggregate after `createComposed(...)` constructs the wrapper. */
   [ATTACH_WINRT_AGGREGATE](aggregate: Disposable): void {
     this.#aggregate = aggregate;
+  }
+
+  /** @internal Return the attached aggregate's non-delegating `innerUnknown` pointer, if composed. */
+  [BORROW_WINRT_INNER](): COMPointer | null {
+    const agg = this.#aggregate as (Disposable & { readonly innerUnknown?: COMPointer | null }) | null;
+    const inner = agg?.innerUnknown ?? null;
+    return inner && !inner.released ? inner : null;
+  }
+
+  static [Symbol.hasInstance](instance: unknown): boolean {
+    return isWinRTInstanceOf(instance, this);
+  }
+}
+
+const pendingBaseLinks: Array<() => boolean> = [];
+
+/**
+ * Resolve all deferred cross-namespace WinRT base class prototype links queued
+ * during circular ESM module initialization. Safe and idempotent to call at any time.
+ */
+export function flushProjectedBases(): void {
+  for (let pass = 0; pass < 16 && pendingBaseLinks.length > 0; pass++) {
+    let progressed = false;
+    for (let i = pendingBaseLinks.length - 1; i >= 0; i--) {
+      if (pendingBaseLinks[i]()) {
+        pendingBaseLinks.splice(i, 1);
+        progressed = true;
+      }
+    }
+    if (!progressed) break;
+  }
+}
+
+/**
+ * Resolve a cross-namespace WinRT base class constructor for `class Derived extends ...`.
+ * When circular ESM module evaluation encounters a TDZ `ReferenceError` on the sibling
+ * namespace binding, returns a self-healing bridge subclass linked synchronously by
+ * {@link flushProjectedBases} before user code executes.
+ */
+export function resolveProjectedBase<TBase extends abstract new (...args: any[]) => any>(getBase: () => TBase): TBase {
+  try {
+    const base = getBase();
+    if (typeof base === "function") return base;
+  } catch {
+    // Sibling module is mid-evaluation in a circular ESM import graph (TDZ).
+  }
+  class DeferredProjectedBase extends WinRTObject {
+    constructor(...args: any[]) {
+      if (pendingBaseLinks.length > 0) flushProjectedBases();
+      super(...(args as [COMPointer, (Disposable | null)?]));
+    }
+  }
+  pendingBaseLinks.push(() => {
+    try {
+      const base = getBase();
+      if (typeof base !== "function") return false;
+      Object.setPrototypeOf(DeferredProjectedBase.prototype, base.prototype);
+      Object.setPrototypeOf(DeferredProjectedBase, base);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+  return DeferredProjectedBase as unknown as TBase;
+}
+
+/**
+ * WinRT `instanceof` check supporting intra- and cross-namespace JS prototype
+ * chains, separately generated projections (`ancestorClassNames`), and raw
+ * `WinRTObject.fromAddress(...)` wrappers (via `defaultInterface` `QueryInterface` probe).
+ */
+export function isWinRTInstanceOf(
+  value: unknown,
+  targetClass: Function & { readonly className?: string; readonly defaultInterface?: InterfaceDef<any> },
+): boolean {
+  if (pendingBaseLinks.length > 0) flushProjectedBases();
+  if (Function.prototype[Symbol.hasInstance].call(targetClass, value)) return true;
+  if (targetClass === WinRTObject) return false;
+  if (!Function.prototype[Symbol.hasInstance].call(WinRTObject, value)) return false;
+  // Only projected WinRT classes (defining their own static `className`) participate in WinRT metadata/QI matching;
+  // user ES6 subclasses rely strictly on their JS prototype chain checked above.
+  if (!Object.hasOwn(targetClass, "className")) return false;
+  const obj = value as WinRTObject;
+  const ctor = obj.constructor as Function & { readonly className?: string; readonly ancestorClassNames?: ReadonlySet<string> };
+  const targetName = targetClass.className;
+  if (typeof targetName === "string" && targetName.length > 0) {
+    if (ctor.className === targetName || ctor.ancestorClassNames?.has(targetName)) return true;
+  }
+  const targetAncestors = Object.hasOwn(targetClass, "ancestorClassNames")
+    ? (targetClass as { readonly ancestorClassNames?: ReadonlySet<string> }).ancestorClassNames
+    : undefined;
+  const canProbePolymorphic =
+    obj.constructor === WinRTObject ||
+    (typeof ctor.className === "string" && ctor.className.length > 0 && Boolean(targetAncestors?.has(ctor.className))) ||
+    Function.prototype.isPrototypeOf.call(obj.constructor, targetClass);
+  if (canProbePolymorphic && !obj.released && Object.hasOwn(targetClass, "defaultInterface")) {
+    const iface = targetClass.defaultInterface;
+    if (iface && !iface.iid.equals(IInspectable.iid)) {
+      try {
+        const probe = obj.raw.tryQueryInterface(iface);
+        if (probe) {
+          probe.Release();
+          return true;
+        }
+      } catch {
+        return false;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Borrow an `[Overridable]` interface pointer from `self`'s aggregated `innerUnknown`
+ * when `self` is a composed subclass (so `super.measureOverride(...)` / `super.onLaunched(...)`
+ * invokes C++/WinRT's base implementation without re-entering `outer`), or from `self.raw` otherwise.
+ */
+export function borrowOverrideBaseInterface<I extends InterfaceDef<any>>(
+  self: WinRTObject,
+  iface: I,
+): { readonly ptr: InterfacePointer<I>; [Symbol.dispose](): void } {
+  const inner = self[BORROW_WINRT_INNER]();
+  return borrowWinRTInterface(inner ?? self.raw, iface);
+}
+
+/**
+ * Transfer or `AddRef` a marshalled WinRT COM interface pointer into a native
+ * `[out, retval]` pointer slot (used by value-returning WinRT delegates and overrides).
+ */
+export function writeWinRTOutPointer(outAddr: bigint, marshalled: MarshalledWinRTPointer): void {
+  if (!outAddr || outAddr === 0n) {
+    if (marshalled.owned && !marshalled.owned.released) marshalled.owned.Release();
+    throw new COMError(E_POINTER);
+  }
+  try {
+    if (marshalled.owned && !marshalled.owned.released) {
+      writeValue(outAddr, c_void_p, marshalled.owned.address);
+      marshalled.owned.detach();
+    } else if (marshalled.ptr && marshalled.ptr !== 0n) {
+      const addRefd = COMPointer.fromAddress(marshalled.ptr, IUnknown, { addRef: true });
+      try {
+        writeValue(outAddr, c_void_p, addRefd.address);
+        addRefd.detach();
+      } catch (err) {
+        if (!addRefd.released) addRefd.Release();
+        throw err;
+      }
+    } else {
+      writeValue(outAddr, c_void_p, 0n);
+    }
+  } catch (err) {
+    if (marshalled.owned && !marshalled.owned.released) marshalled.owned.Release();
+    throw err;
   }
 }
 
