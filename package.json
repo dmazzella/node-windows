@@ -1,6 +1,6 @@
 {
   "name": "@node-ctypes/windows",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Typed Windows (Win32, COM, WinRT & Windows App SDK) projections and .winmd TypeScript code generator for Node.js powered by @node-ctypes/comtypes and node-ctypes",
   "author": "Damiano Mazzella",
   "license": "MIT",
@@ -84,7 +84,7 @@
     "prepublishOnly": "npm test"
   },
   "dependencies": {
-    "@node-ctypes/comtypes": "^0.4.2",
+    "@node-ctypes/comtypes": "^0.4.4",
     "node-ctypes": "^2.20.0"
   },
   "devDependencies": {
