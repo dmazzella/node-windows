@@ -5,6 +5,17 @@ All notable changes to `@node-ctypes/windows` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-30
+
+### Changed
+
+- Updated `@node-ctypes/comtypes` dependency to `^0.4.5`.
+
+### Fixed
+
+- **Non-blocking libuv IOCP cooperation in `startWin32MessageLoop()`**:
+  - Upgraded `startWin32MessageLoop()` (`src/win32/runtime.ts`) onto `@node-ctypes/comtypes` `0.4.5`'s libuv-cooperative message pump so background `node-ctypes` `callAsync` calls, `ThreadSafeFunction` WinRT async completions, filesystem/network I/O, and workers never stall in `MsgWaitForMultipleObjectsEx` while WinUI 3, Win32, and STA COM message bursts continue to drain with near-zero latency.
+
 ## [0.3.0] - 2026-12-26
 
 ### Added

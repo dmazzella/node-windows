@@ -1,7 +1,7 @@
 export * as ctypes from "node-ctypes";
 export * as comtypes from "@node-ctypes/comtypes";
 
-export const version = "0.3.0";
+export const version = "0.3.1";
 
 export { BlobReader, decodeFieldSig, decodeMethodSig, Ecma335File, ElementType, readSigType, TableId } from "./ecma335/index.ts";
 export type {

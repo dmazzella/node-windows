@@ -366,11 +366,18 @@ describe("WinRT runtime features (comtypes 0.4 integration, WeakRef, PropertyVal
     assert.equal(inflight.closed, true);
   });
 
-  it("delegates Win32 message pump helpers cleanly to @node-ctypes/comtypes", async () => {
+  it("delegates Win32 message pump helpers cleanly to @node-ctypes/comtypes without stalling callAsync", async () => {
     assert.equal(typeof pumpWin32Messages(), "number");
     assert.equal(typeof waitAndPumpWin32Messages(1), "number");
+    const k32 = loadWin32Dll("kernel32.dll");
+    const GetTickCount64 = k32.func("GetTickCount64", c_uint64, []);
     using loop = startWin32MessageLoop(4);
-    await new Promise((r) => setTimeout(r, 15));
+    const t0 = performance.now();
+    for (let i = 0; i < 60; i++) {
+      await GetTickCount64.callAsync();
+    }
+    const elapsed = performance.now() - t0;
+    assert.ok(elapsed < 300, `Expected startWin32MessageLoop not to stall callAsync, took ${elapsed.toFixed(1)}ms`);
     loop.stop();
     // Idempotent stop
     loop.stop();
@@ -1165,13 +1172,13 @@ describe("WinRT runtime features (comtypes 0.4 integration, WeakRef, PropertyVal
     assert.equal(earlyReleased, true, "iterateVectorView.return() before first .next() must release adopted COM pointer immediately");
     assert.deepEqual(earlyIt.next(), { done: true, value: undefined });
 
-    // 0.3.0: Node.js 24+ `require(esm)` CommonJS parity across all package exports + `version`
-    assert.equal(version, "0.3.0");
+    // 0.3.0+: Node.js 24+ `require(esm)` CommonJS parity across all package exports + `version`
+    assert.equal(version, "0.3.1");
     const cjsRequire = createRequire(import.meta.url);
     const pkgJsonPath = resolve(import.meta.dirname, "../../package.json");
     const cjsFromPkg = createRequire(pkgJsonPath);
     const cjsMain = cjsFromPkg("@node-ctypes/windows");
-    assert.equal(cjsMain.version, "0.3.0");
+    assert.equal(cjsMain.version, "0.3.1");
     assert.equal(cjsMain.WinRTObject, WinRTObject);
     for (const sub of [
       "@node-ctypes/windows/win32",

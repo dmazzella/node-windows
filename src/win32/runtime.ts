@@ -404,13 +404,11 @@ export function waitAndPumpWin32Messages(timeoutMs = 8): number {
 }
 
 /**
- * Start a low-latency Win32 message loop interleaved with Node.js's libuv event
- * loop via `MsgWaitForMultipleObjectsEx` + `setImmediate`.
+ * Start a low-latency Win32 message loop cooperative with Node.js's libuv event loop.
  *
  * Delegates to `@node-ctypes/comtypes`'s `startMessagePump({ mode: "wait", interval })`:
- * wakes up in microseconds whenever mouse/keyboard/WinUI 3 messages arrive,
- * uses ~0% CPU when idle, and yields at least every `idleYieldMs` so libuv
- * timers, promises, and `SIGINT` stay responsive.
+ * lets libuv's IOCP own idle sleep so `callAsync` / async I/O completions never stall,
+ * while draining interactive mouse/keyboard/WinUI 3/COM STA bursts via non-blocking `PeekMessageW`.
  */
 export function startWin32MessageLoop(idleYieldMs = 8): Disposable & { stop(): void } {
   if (process.platform !== "win32") {
